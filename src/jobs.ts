@@ -75,6 +75,8 @@ export function createJobs(app: FastifyInstance) {
     await app.liveGames
       .forgetEndedGames()
       .catch((err) => app.log.error({ err }, "Checking for games that ended elsewhere failed"));
+    // Players gone without a server having seen them leave (a crash)
+    await app.liveGames.noteAbsentPlayers();
     const ids = await gameRepository.findIdsPastDeadline(app.pg, new Date(), 50);
     // One game that fails to resolve (it comes first again next time, the
     // oldest deadline) must not hold up the others

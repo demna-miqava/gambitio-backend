@@ -95,7 +95,10 @@ Migration 014 needs the `pg_trgm` extension (available on Neon) and builds
 indexes on `users`, `games` and `friend_requests`. Each migration runs in one
 transaction, so the indexes are built without `CONCURRENTLY`: writes to those
 tables wait until it finishes. On a small database that's a moment; on a
-large one, run it when nobody is playing.
+large one, run it when nobody is playing. The same goes for migration 048
+(an index on `solved_puzzles`) and 050 (one on `users`). Migrations 048 to
+050 give up after waiting three seconds for a lock rather than hold up
+writes behind them: if one fails that way, run the command again.
 
 Optional, the full puzzle set (see README):
 
@@ -116,8 +119,10 @@ builds the container image and deploys the Worker.
 
 - Sign up, finish profile setup, and play a game between two browsers
   (one private window): moves, clocks, resign, rematch.
-- Close one player's tab mid-game and confirm the opponent sees them go and
-  the game is settled by the clock.
+- Close one player's tab mid-game and confirm the opponent sees them marked
+  as disconnected and, once the wait is over (15 seconds in bullet, 30 in
+  blitz, a minute in rapid), can claim the win; left alone, the game is
+  settled by the clock.
 - `npx wrangler tail` shows Worker and container logs.
 
 ## Scaling

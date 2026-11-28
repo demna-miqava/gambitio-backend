@@ -71,6 +71,45 @@ function play(chess: Chess, uci: string) {
     return null;
   }
 }
+/** How far back a streak is counted: a longer one reads as this many days */
+export const STREAK_WINDOW_DAYS = 365;
+
+/**
+ * Whether `zone` is an IANA time zone name ("Europe/Berlin", an alias like
+ * "Asia/Calcutta", "UTC"), as a browser's
+ * Intl.DateTimeFormat().resolvedOptions().timeZone gives it. Offsets
+ * ("+05:00") are refused: Postgres reads their sign the other way round.
+ */
+export function isTimeZone(zone: string): boolean {
+  if (!/^[A-Za-z][A-Za-z0-9_+\-/]{0,63}$/.test(zone)) return false;
+  try {
+    new Intl.DateTimeFormat("en-US", { timeZone: zone });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export interface PuzzleStreak {
+  /** Days in a row with a solved puzzle, up to and including today (or yesterday, if none today yet) */
+  days: number;
+  /** Whether today already counts: if not, the streak ends tonight unless a puzzle is solved */
+  solvedToday: boolean;
+}
+
+/**
+ * The streak from the days on which a puzzle was solved, each as how many
+ * days ago it was (0 is today), in any order. A day without a solve ends
+ * it, except today, which still has time left.
+ */
+export function streakFromDaysAgo(daysAgo: readonly number[]): PuzzleStreak {
+  const solved = new Set(daysAgo);
+  const solvedToday = solved.has(0);
+  let days = 0;
+  for (let day = solvedToday ? 0 : 1; solved.has(day); day++) days++;
+  return { days, solvedToday };
+}
+
 /**
  * Themes only change when puzzles are imported, and the counts are read
  * from a small table the import fills, so a stale entry is served while it
@@ -279,6 +318,29 @@ export class PuzzleService {
    * puzzles are imported (puzzle_theme_counts, migration 031), not here:
    * counting means reading every puzzle. Cached in Redis.
    */
+  /**
+   * The user's puzzle streak, with days counted in `timeZone` (an IANA name
+   * checked with isTimeZone). Any solved puzzle counts, in any mode (every
+   * solve is in solved_puzzles). One range scan of the user's solves of the
+   * last STREAK_WINDOW_DAYS (migration 048).
+   */
+  async streak(userId: number, timeZone: string): Promise<PuzzleStreak> {
+    const read = (zone: string) =>
+      this.fastify.pg.query<{ ago: number }>(
+        `SELECT DISTINCT (now() AT TIME ZONE $2)::date - ("solvedAt" AT TIME ZONE $2)::date AS ago
+         FROM solved_puzzles
+         WHERE "userId" = $1 AND "solvedAt" >= now() - make_interval(days => $3)`,
+        [userId, zone, STREAK_WINDOW_DAYS + 1]
+      );
+    const { rows } = await read(timeZone).catch((error: unknown) => {
+      // A zone this runtime knows and the database's time zone data doesn't
+      // (invalid_parameter_value): UTC days rather than no streak
+      if ((error as { code?: string }).code === "22023" && timeZone !== "UTC") return read("UTC");
+      throw error;
+    });
+    return streakFromDaysAgo(rows.map((r) => r.ago));
+  }
+
   async themes(): Promise<ThemeCount[]> {
     return cachedValue(
       this.fastify.redis,

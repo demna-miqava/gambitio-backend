@@ -32,6 +32,14 @@ export const gameHistoryQuery = paginationSchema
       .max(30)
       .regex(/^[a-zA-Z0-9_]+$/, "Not a username")
       .optional(),
+    /**
+     * "true" adds each game's PGN to a page of up to 20 games (Home's recent
+     * games name the opening from it); ignored on a longer page
+     */
+    moves: z
+      .enum(["true", "false"])
+      .transform((v) => v === "true")
+      .optional(),
     /** Games started at or after this instant */
     since: z.coerce.date().optional(),
     /** Games started before this instant */

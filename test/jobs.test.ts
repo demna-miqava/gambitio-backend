@@ -42,6 +42,7 @@ function fakeApp() {
       startDeadlineTimers: async () => {},
       resolveDeadline: async (_id: number) => {},
       forgetEndedGames: async () => {},
+      noteAbsentPlayers: async () => {},
       stop: () => {},
     },
     hub: {

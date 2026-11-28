@@ -144,8 +144,21 @@ export interface GameResponse {
   blackPlayer: PlayerResponse;
 }
 
-/** A game in the history list: no move list or position (open the game for those). */
-export type GameListItem = Omit<GameResponse, "pgn" | "fen">;
+/** What a player's computer review of a game came to (migration 049); null for a side with no judged move. */
+export interface GameAccuracy {
+  white: number | null;
+  black: number | null;
+}
+
+/**
+ * A game in the history list: no position, and no move list unless the page
+ * was asked for with it. `accuracy` is from the review the player reading
+ * the list saved for the game, null if they haven't.
+ */
+export type GameListItem = Omit<GameResponse, "pgn" | "fen"> & {
+  accuracy?: GameAccuracy | null;
+  pgn?: string | null;
+};
 
 export interface PaginatedGamesResponse {
   data: GameListItem[];

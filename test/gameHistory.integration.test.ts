@@ -204,4 +204,65 @@ describe("game history filters", { skip }, () => {
       assert.equal(res.statusCode, 400, query);
     }
   });
+  describe("reviews and moves", () => {
+    const review = (gameId: number, as: string, body: object) =>
+      app.inject({
+        method: "PUT",
+        url: `/api/games/${gameId}/review`,
+        headers: { authorization: `Bearer ${as}` },
+        payload: body,
+      });
+    const accuracyOf = (body: { data: { id: number; accuracy: unknown }[] }, name: string) =>
+      body.data.find((g) => g.id === ids[name])!.accuracy;
+
+    test("a player's review of their game shows in their lists only", async () => {
+      const saved = await review(ids.winWhiteBob!, alice.clerkId, { whiteAccuracy: 91.26, blackAccuracy: 74 });
+      assert.equal(saved.statusCode, 204, saved.body);
+
+      const hers = await games("", alice.clerkId);
+      assert.deepEqual(accuracyOf(hers, "winWhiteBob"), { white: 91.3, black: 74 });
+      assert.equal(accuracyOf(hers, "lossBlackBob"), null);
+      // Bob played the game too, but hasn't reviewed it himself
+      assert.equal(accuracyOf(await games("", bob.clerkId), "winWhiteBob"), null);
+      // With filters too
+      assert.deepEqual(accuracyOf(await games("result=won", alice.clerkId), "winWhiteBob"), { white: 91.3, black: 74 });
+
+      // His own review is his own, and a second one replaces the first
+      await review(ids.winWhiteBob!, bob.clerkId, { whiteAccuracy: 50, blackAccuracy: null });
+      await review(ids.winWhiteBob!, bob.clerkId, { whiteAccuracy: 60, blackAccuracy: null });
+      assert.deepEqual(accuracyOf(await games("", bob.clerkId), "winWhiteBob"), { white: 60, black: null });
+      assert.deepEqual(accuracyOf(await games("", alice.clerkId), "winWhiteBob"), { white: 91.3, black: 74 });
+      assert.equal((await app.pg.query(`SELECT 1 FROM game_reviews`)).rowCount, 2);
+    });
+
+    test("only for a finished game the player was in, with numbers that can be accuracies", async () => {
+      const ok = { whiteAccuracy: 80, blackAccuracy: 80 };
+      // Carol wasn't in it; the live game isn't over; no such game
+      assert.equal((await review(ids.winWhiteBob!, carol.clerkId, ok)).statusCode, 404);
+      assert.equal((await review(ids.liveBob!, alice.clerkId, ok)).statusCode, 404);
+      assert.equal((await review(999_999, alice.clerkId, ok)).statusCode, 404);
+      for (const body of [{ whiteAccuracy: 101, blackAccuracy: 80 }, { whiteAccuracy: -1, blackAccuracy: 80 }, { whiteAccuracy: "90" }, {}]) {
+        assert.equal((await review(ids.winWhiteBob!, alice.clerkId, body)).statusCode, 400, JSON.stringify(body));
+      }
+      assert.equal((await app.pg.query(`SELECT 1 FROM game_reviews`)).rowCount, 0);
+    });
+
+    test("moves come with a short page when asked for, and not otherwise", async () => {
+      await app.pg.query(`UPDATE games SET pgn = '1. e4 e5' WHERE id = $1`, [ids.winWhiteBob]);
+      const page = async (query: string) => {
+        const res = await app.inject({
+          url: `/api/users/${alice.id}/games?${query}`,
+          headers: { authorization: `Bearer ${alice.clerkId}` },
+        });
+        assert.equal(res.statusCode, 200, res.body);
+        return res.json().data as { id: number; pgn?: string | null }[];
+      };
+      const withMoves = await page("limit=20&moves=true");
+      assert.equal(withMoves.find((g) => g.id === ids.winWhiteBob)!.pgn, "1. e4 e5");
+      assert.equal(withMoves.find((g) => g.id === ids.lossBlackBob)!.pgn, null);
+      assert.ok((await page("limit=20")).every((g) => !("pgn" in g)));
+      assert.ok((await page("limit=50&moves=true")).every((g) => !("pgn" in g)));
+      assert.equal((await page("limit=20&moves=true&opponent=bob")).find((g) => g.id === ids.winWhiteBob)!.pgn, "1. e4 e5");
+    });
+  });
 });

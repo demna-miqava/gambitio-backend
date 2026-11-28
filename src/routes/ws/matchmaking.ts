@@ -25,7 +25,7 @@ export async function matchmakingWebSocketRoute(fastify: FastifyInstance) {
       socket.close();
       return;
     }
-    const { time, increment } = query.data;
+    const { time, increment, rated } = query.data;
 
     let requestId: number | null = null;
     let closed = false;
@@ -55,7 +55,7 @@ export async function matchmakingWebSocketRoute(fastify: FastifyInstance) {
         topics: [topics.matchmaking(user.id)],
         presence: "matchmaking",
       });
-      const entry = await matchmaking.enqueue(user.id, time, increment);
+      const entry = await matchmaking.enqueue(user.id, time, increment, rated);
       requestId = entry.id;
       // The player left or cancelled while we were adding them: that ran
       // before requestId was set, so take them back out here.
@@ -65,7 +65,7 @@ export async function matchmakingWebSocketRoute(fastify: FastifyInstance) {
       }
       sendJson(socket, {
         type: "searching",
-        data: { message: "Searching for opponent...", time, increment, rating: entry.rating },
+        data: { message: "Searching for opponent...", time, increment, rated, rating: entry.rating },
       });
       await matchmaking.tryMatch(entry.id);
     } catch (error) {

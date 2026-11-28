@@ -8,6 +8,14 @@ import { saveBotGameSchema, saveTableGameSchema } from "../schemas/gameSchemas.j
 import { SHARE_TOKEN_PATTERN } from "../utils/shareToken.js";
 
 const gameIdParams = z.object({ id: z.coerce.number().int().positive().max(2_147_483_647) });
+/** A side's accuracy: 0 to 100 to one decimal, or null when it made no judged move */
+const accuracy = z
+  .number()
+  .min(0)
+  .max(100)
+  .transform((n) => Math.round(n * 10) / 10)
+  .nullable();
+const reviewBody = z.object({ whiteAccuracy: accuracy, blackAccuracy: accuracy });
 const shareTokenParams = z.object({ token: z.string().regex(SHARE_TOKEN_PATTERN) });
 const shareLimit = { rateLimit: { max: 30, timeWindow: "1 minute" } };
 const publicLimit = { rateLimit: { max: 60, timeWindow: "1 minute" } };
@@ -81,6 +89,21 @@ export async function gameRoutes(fastify: FastifyInstance) {
     if (!game) throw new AppError("Game not found", "GAME_NOT_FOUND", 404);
     return game;
   });
+
+  // PUT /games/:id/review - What the signed-in player's computer review of
+  // one of their own finished games came to (the review runs in their
+  // browser). Kept per player and only shown back to them, in their game
+  // lists. 404 for a game they didn't play or that isn't over.
+  fastify.put(
+    "/games/:id/review",
+    { preHandler: authMiddleware, config: { rateLimit: { max: 30, timeWindow: "1 minute" } } },
+    async (request, reply) => {
+      const { id } = gameIdParams.parse(request.params);
+      const { whiteAccuracy, blackAccuracy } = reviewBody.parse(request.body);
+      await gameService.saveReview(id, request.user!.id, { white: whiteAccuracy, black: blackAccuracy });
+      return reply.status(204).send();
+    }
+  );
 
   // POST /games/:id/share - The game's share link, made on first use (its
   // players only, once it's over). The page is /share/<token> on the site.

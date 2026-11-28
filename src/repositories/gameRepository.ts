@@ -494,6 +494,17 @@ export const gameRepository = {
     return rows[0] ?? null;
   },
 
+  /** Which of these games are in progress with both sides' first moves made (the clock runs). */
+  async findClockRunningIds(db: Queryable, gameIds: readonly number[]): Promise<number[]> {
+    if (gameIds.length === 0) return [];
+    const { rows } = await db.query<{ id: number }>(
+      `SELECT id FROM games
+       WHERE id = ANY($1::int[]) AND status = 'in_progress' AND "numMoves" - "startPly" >= 2`,
+      [gameIds]
+    );
+    return rows.map((r) => r.id);
+  },
+
   /** Every game in progress with its deadline, to arm deadline timers at startup. */
   async findLiveDeadlines(db: Queryable): Promise<{ id: number; deadlineAt: Date | null }[]> {
     const { rows } = await db.query<{ id: number; deadlineAt: Date | null }>(
@@ -613,6 +624,57 @@ export const gameRepository = {
       [userId, offset + limit, limit, offset]
     );
     return rows;
+  },
+
+  /**
+   * What goes with a history page beyond its rows: for each of these games,
+   * the review `viewerId` saved for it (migration 049), and its PGN when
+   * `moves` is set. One lookup by primary key per game; nothing is read
+   * when there are no games.
+   */
+  async findListExtras(
+    db: Queryable,
+    gameIds: readonly number[],
+    viewerId: number,
+    moves: boolean
+  ): Promise<Map<number, { whiteAccuracy: number | null; blackAccuracy: number | null; reviewed: boolean; pgn: string | null }>> {
+    if (gameIds.length === 0) return new Map();
+    const { rows } = await db.query<{
+      id: number;
+      whiteAccuracy: number | null;
+      blackAccuracy: number | null;
+      reviewed: boolean;
+      pgn: string | null;
+    }>(
+      `SELECT g.id, r."whiteAccuracy", r."blackAccuracy", r."gameId" IS NOT NULL AS reviewed,
+         CASE WHEN $3 THEN g.pgn END AS pgn
+       FROM games g LEFT JOIN game_reviews r ON r."gameId" = g.id AND r."userId" = $2
+       WHERE g.id = ANY($1::int[]) AND ($3 OR r."gameId" IS NOT NULL)`,
+      [gameIds, viewerId, moves]
+    );
+    return new Map(rows.map(({ id, ...extras }) => [id, extras]));
+  },
+
+  /**
+   * Saves what `userId`'s review of a game came to, replacing an earlier
+   * one. False if the game isn't one they played, or isn't over.
+   */
+  async saveReview(
+    db: Queryable,
+    userId: number,
+    gameId: number,
+    accuracy: { white: number | null; black: number | null }
+  ): Promise<boolean> {
+    const { rowCount } = await db.query(
+      `INSERT INTO game_reviews ("userId", "gameId", "whiteAccuracy", "blackAccuracy")
+       SELECT $1, id, $3, $4 FROM games
+       WHERE id = $2 AND status = 'finished' AND ("whiteId" = $1 OR "blackId" = $1)
+       ON CONFLICT ("userId", "gameId") DO UPDATE SET
+         "whiteAccuracy" = EXCLUDED."whiteAccuracy", "blackAccuracy" = EXCLUDED."blackAccuracy",
+         "updatedAt" = now()`,
+      [userId, gameId, accuracy.white, accuracy.black]
+    );
+    return (rowCount ?? 0) > 0;
   },
 
   /**

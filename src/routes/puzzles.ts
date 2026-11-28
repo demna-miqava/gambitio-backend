@@ -1,7 +1,7 @@
 import type { FastifyInstance } from "fastify";
 import { z } from "zod";
 import { authMiddleware } from "../middleware/auth.js";
-import { isRatedPool, PuzzleService } from "../services/puzzleService.js";
+import { isRatedPool, isTimeZone, PuzzleService } from "../services/puzzleService.js";
 
 /** Keyset cursor "<rating>:<id>" of the last puzzle on the previous page. */
 const cursorSchema = z
@@ -25,6 +25,11 @@ const puzzlesQuery = z.object({
    * disjoint halves of the puzzles (see RATED_POOL_SQL).
    */
   mode: z.enum(["ascending", "rated"]).default("ascending"),
+});
+
+const streakQuery = z.object({
+  /** The player's IANA time zone ("Europe/Berlin"), so a day is their day. Default: UTC */
+  tz: z.string().max(64).refine(isTimeZone, "Unknown time zone").default("UTC"),
 });
 
 const solveParams = z.object({ id: z.string().min(1).max(32) });
@@ -66,6 +71,17 @@ export async function puzzleRoutes(fastify: FastifyInstance) {
    */
   fastify.get("/puzzles/themes", { preHandler: authMiddleware }, async () => {
     return { data: await puzzleService.themes() };
+  });
+
+  /**
+   * GET /api/puzzles/streak?tz=Europe/Berlin
+   * { days, solvedToday }: the days in a row, in that time zone, on which the
+   * user solved a puzzle in any mode. Without a solve today the streak still
+   * stands (it counts up to yesterday) until the day is over.
+   */
+  fastify.get("/puzzles/streak", { preHandler: authMiddleware }, async (request) => {
+    const { tz } = streakQuery.parse(request.query);
+    return puzzleService.streak(request.user!.id, tz);
   });
 
   /**

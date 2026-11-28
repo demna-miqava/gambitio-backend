@@ -109,7 +109,7 @@ test("a deadline timer whose resolve fails tries again", async (t) => {
 test("a player's socket here keeps the clock sweep running, an idle instance doesn't", () => {
   const { live } = service(() => []);
   assert.equal(live.needsClockSweep, false);
-  const detach = live.attachPlayer(3, { stop: () => {} });
+  const detach = live.attachPlayer(3, { userId: 1, opponentId: 2, time: 180, stop: () => {} });
   assert.equal(live.needsClockSweep, true);
   detach();
   assert.equal(live.needsClockSweep, false);

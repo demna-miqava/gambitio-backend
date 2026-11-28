@@ -8,6 +8,8 @@ import { LISTED_TOTAL_CACHE_SECONDS, listedTotalCacheKey, myPositionCacheKey } f
 export type StatsVariant = TimeControl | "all";
 const VARIANTS: TimeControl[] = ["bullet", "blitz", "rapid"];
 const MAX_HISTORY_POINTS = 30;
+/** Games in a rating card's trend line (the summary's `recent`) */
+const RECENT_RATING_GAMES = 12;
 const DAY_MS = 24 * 60 * 60 * 1000;
 
 interface UserRatings {
@@ -135,6 +137,7 @@ export class StatsService {
       draws: number;
       delta: number;
       peakAt: Date | null;
+      recent: number[];
     }>(
       `WITH played AS (${PLAYED})
        SELECT variant, COUNT(*)::int AS games,
@@ -143,7 +146,10 @@ export class StatsService {
          COALESCE(SUM(change) FILTER (WHERE "createdAt" >= $2), 0)::int AS delta,
          -- The most recent game that ended at the peak rating
          MAX("createdAt") FILTER (WHERE before + change =
-           CASE variant WHEN 'bullet' THEN $3::int WHEN 'blitz' THEN $4::int ELSE $5::int END) AS "peakAt"
+           CASE variant WHEN 'bullet' THEN $3::int WHEN 'blitz' THEN $4::int ELSE $5::int END) AS "peakAt",
+         -- The rating after each of the last few games, newest first: the
+         -- trend line beside the rating
+         (array_agg(before + change ORDER BY "createdAt" DESC, id DESC))[1:${RECENT_RATING_GAMES}] AS recent
        FROM played GROUP BY variant`,
       [
         userId,
@@ -154,7 +160,6 @@ export class StatsService {
       ]
     );
     const byVariant = new Map(rows.map((r) => [r.variant, r]));
-
     const stats = Object.fromEntries(
       VARIANTS.map((variant) => {
         const row = byVariant.get(variant);
@@ -174,6 +179,8 @@ export class StatsService {
             losses: games - wins - draws,
             draws,
             games,
+            // Ratings after the last games, oldest first (none before the first rated game)
+            recent: [...(row?.recent ?? [])].reverse(),
           },
         ];
       })

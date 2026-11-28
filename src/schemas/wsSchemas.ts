@@ -30,6 +30,8 @@ export const gameClientMessageSchema = z.discriminatedUnion("type", [
   // Asks to take back the sender's last move (and the reply after it)
   z.object({ type: z.literal("takeback_request") }),
   z.object({ type: z.literal("takeback_response"), accepted: z.boolean() }),
+  // Claims the win against an opponent who has left the game (LiveGameService.claimWin)
+  z.object({ type: z.literal("claim_win") }),
   // A hint that a clock reached zero; the server checks its own clock
   z.object({ type: z.literal("timeout") }),
   // Adds GIVE_TIME_MS to the opponent's clock
@@ -59,6 +61,12 @@ export const timeSettingsSchema = z.object({
 export const matchmakingQuerySchema = z.object({
   time: z.coerce.number().int().min(TIME_LIMITS.minTime).max(TIME_LIMITS.maxTime),
   increment: z.coerce.number().int().min(0).max(TIME_LIMITS.maxIncrement).default(0),
+  // "false" searches for a casual game: no rating changes, and only paired
+  // with other casual searches (migration 047). Older clients leave it out
+  rated: z
+    .enum(["true", "false"])
+    .default("true")
+    .transform((v) => v === "true"),
 });
 
 export const matchmakingClientMessageSchema = z.object({ type: z.literal("cancel_match") });

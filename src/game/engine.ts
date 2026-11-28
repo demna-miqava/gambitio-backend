@@ -6,6 +6,8 @@ export type GameResult = "white_win" | "black_win" | "draw" | "aborted";
 export type EndReason =
   | "checkmate"
   | "resignation"
+  // The opponent claimed the win after this player left the game (LiveGameService.claimWin)
+  | "abandonment"
   | "timeout"
   | "timeout_vs_insufficient_material"
   | "stalemate"

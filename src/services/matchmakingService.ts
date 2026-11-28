@@ -38,13 +38,16 @@ const ratingRangeSql = (alias: string) => `LEAST(
 
 /**
  * SQL condition: queue row `m` is an opponent the player of queue row `self`
- * may be paired with: another player, the same time control, a rating
+ * may be paired with: another player, the same time control, the same kind
+ * of game (rated or casual), a rating
  * within `self`'s window (which widens with `self`'s wait), no block between
  * the two, and not in a game. Both are trusted table aliases.
  */
 const opponentSql = (self: string, m: string) => `
   ${m}.id <> ${self}.id AND ${m}."userId" <> ${self}."userId"
   AND ${m}.time = ${self}.time AND ${m}.increment = ${self}.increment
+  -- Rated and casual searches never meet (migration 047)
+  AND ${m}.rated = ${self}.rated
   AND ${m}.rating BETWEEN ${self}.rating - ${ratingRangeSql(self)} AND ${self}.rating + ${ratingRangeSql(self)}
   -- Never two players with a block between them
   AND ${notBlockedSql(`${self}."userId"`, `${m}."userId"`)}
@@ -73,7 +76,7 @@ export class MatchmakingService {
    * Adds the user to the queue, replacing any older entry. The new row gets a
    * fresh id, so an older socket closing later can't remove it.
    */
-  async enqueue(userId: number, time: number, increment: number): Promise<MatchmakingRequest> {
+  async enqueue(userId: number, time: number, increment: number, rated = true): Promise<MatchmakingRequest> {
     const request = await this.fastify.pg.transact(async (tx) => {
       const activeGameId = await gameRepository.findActiveGameIdForUser(tx, userId);
       if (activeGameId !== null) throw new AlreadyInGameError(activeGameId);
@@ -83,12 +86,12 @@ export class MatchmakingService {
       // same statement: a delete then an insert let two searches starting
       // at once both insert, and one failed on the one-entry-per-user index
       const { rows } = await tx.query<MatchmakingRequest>(
-        `INSERT INTO matchmaking ("userId", rating, time, increment)
-         SELECT id, "${col}", $2, $3 FROM users WHERE id = $1
+        `INSERT INTO matchmaking ("userId", rating, time, increment, rated)
+         SELECT id, "${col}", $2, $3, $4 FROM users WHERE id = $1
          ON CONFLICT ("userId") DO UPDATE SET id = DEFAULT, "createdAt" = DEFAULT,
-           rating = EXCLUDED.rating, time = EXCLUDED.time, increment = EXCLUDED.increment
-         RETURNING id, "createdAt", rating, time, increment, "userId"`,
-        [userId, time, increment]
+           rating = EXCLUDED.rating, time = EXCLUDED.time, increment = EXCLUDED.increment, rated = EXCLUDED.rated
+         RETURNING id, "createdAt", rating, time, increment, rated, "userId"`,
+        [userId, time, increment, rated]
       );
       return rows[0]!;
     });
@@ -164,14 +167,15 @@ export class MatchmakingService {
         selfUserId: number;
         time: number;
         increment: number;
+        rated: boolean;
         id: number;
         userId: number;
       }>(
         `WITH self AS MATERIALIZED (
-           SELECT id, "userId", rating, time, increment, "createdAt" FROM matchmaking
+           SELECT id, "userId", rating, time, increment, rated, "createdAt" FROM matchmaking
            WHERE id = $1 FOR UPDATE SKIP LOCKED
          )
-         SELECT self.id AS "selfId", self."userId" AS "selfUserId", self.time, self.increment,
+         SELECT self.id AS "selfId", self."userId" AS "selfUserId", self.time, self.increment, self.rated,
                 m.id, m."userId"
          FROM self JOIN matchmaking m ON ${opponentSql("self", "m")}
          ORDER BY m."createdAt" LIMIT $2
@@ -200,6 +204,7 @@ export class MatchmakingService {
         userId: opponent.selfUserId,
         time: opponent.time,
         increment: opponent.increment,
+        rated: opponent.rated,
       };
 
       const pair = [self.userId, opponent.userId];
@@ -246,6 +251,8 @@ export class MatchmakingService {
           blackId: selfIsWhite ? opponent.userId : self.userId,
           time: self.time,
           increment: self.increment ?? 0,
+          // A casual search: an unrated game (migration 047)
+          rated: self.rated,
         },
         { locked: players }
       );

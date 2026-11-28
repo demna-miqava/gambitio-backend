@@ -149,6 +149,24 @@ describe("profile stats", { skip }, () => {
       [player.id]
     );
     assert.equal(summary.numberOfGames, rows[0].n);
+
+    // The trend beside each rating: the rating after each of the last 12
+    // rated games of that speed, oldest first
+    for (const [variant, min, max] of [["bullet", 0, 180], ["blitz", 180, 600], ["rapid", 600, 1e9]] as const) {
+      const { rows: last } = await app.pg.query<{ rating: number }>(
+        `SELECT CASE WHEN "whiteId" = $1 THEN "whiteRating" + "whiteRatingChange"
+                     ELSE "blackRating" + "blackRatingChange" END AS rating
+         FROM games WHERE ("whiteId" = $1 OR "blackId" = $1) AND time >= $2 AND time < $3
+           AND status = 'finished' AND result <> 'aborted' AND rated
+         ORDER BY "createdAt" DESC, id DESC LIMIT 12`,
+        [player.id, min, max]
+      );
+      assert.ok(last.length > 0, variant);
+      assert.deepEqual(summary.stats[variant].recent, last.map((r) => r.rating).reverse(), variant);
+    }
+    const fresh = await createUser(app, "fresh");
+    const none = await get(`/api/users/${fresh.id}/stats/summary`, fresh.clerkId);
+    assert.deepEqual(none.stats.blitz.recent, []);
   });
 
   test("ranks and percentile count the listed players", async () => {

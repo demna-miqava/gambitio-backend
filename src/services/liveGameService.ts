@@ -2,6 +2,7 @@ import type { FastifyInstance } from "fastify";
 import type { Chess } from "chess.js";
 import type { TxClient } from "../db.js";
 import { isLiveGame, type LiveGame, type RatingChanges } from "../models/Game.js";
+import { getTimeControl } from "../models/common.js";
 import { gameRepository, saveMoveStatement, type SavedMove } from "../repositories/gameRepository.js";
 import {
   applyMoveTo,
@@ -73,6 +74,8 @@ export interface TxEffects {
   droppedChallenges: DroppedChallenge[];
   /** The players who went into that game (a rematch) */
   startedPlayers: number[];
+  /** Games whose pause for a shutdown this transaction ended (see resumeLocked) */
+  resumed: LiveGame[];
   /**
    * The transaction's last statement, sent in the same simple query as
    * COMMIT to save a round trip. Only for a statement nothing else follows
@@ -103,6 +106,11 @@ export interface LiveMoveTiming {
 
 /** A player's socket on this instance, as LiveGameService tracks it (see attachPlayer). */
 export interface PlayerSocketHandle {
+  /** The player whose socket this is, and the other player of the game */
+  userId: number;
+  opponentId: number;
+  /** The game's starting clock in seconds (see claimAfterMs) */
+  time: number;
   /** Stops per-socket work (the RTT probe) once the game is over */
   stop(): void;
 }
@@ -145,7 +153,56 @@ function clockOf(game: LiveGame): ClockState {
 /** Redis set of the sockets watching a game (not its players); see RealtimeHub.addMembership. */
 export const spectatorsKey = (gameId: number) => `spectators:game:${gameId}`;
 
+/**
+ * Redis set of the players' sockets on a game in progress (see
+ * RealtimeHub.addMembership): who of the two is at the board right now.
+ */
+export const playersKey = (gameId: number) => `players:game:${gameId}`;
+/** When a player's last socket on a game in progress closed (ms), until they come back */
+const goneKey = (gameId: number, userId: number) => `gone:game:${gameId}:${userId}`;
+/**
+ * Counts the changes to a game's gone marks. A mark is written or removed in
+ * the same Redis transaction as the count goes up, so the numbers order the
+ * changes as they happened, whichever server made them and whenever its
+ * message arrives: clients keep the change with the highest number.
+ */
+const connectionSeqKey = (gameId: number) => `gone:game:${gameId}:seq`;
+/** Longer than any game stays in progress with a player away (their clock runs) */
+const GONE_TTL_MS = 6 * 60 * 60_000;
+
+/**
+ * How long a player must have been away from a game before the opponent may
+ * claim the win (LiveGameService.claimWin), by the game's starting clock in
+ * seconds: enough for a reload or a dropped connection to come back in any
+ * time control, short enough that nobody sits through an opponent's whole
+ * clock.
+ */
+export function claimAfterMs(time: number): number {
+  switch (getTimeControl(time)) {
+    case "bullet":
+      return 15_000;
+    case "blitz":
+      return 30_000;
+    case "rapid":
+      return 60_000;
+  }
+}
+
+/** A player's connection to a game changing, as sent to everyone on the game. */
+const playerConnectionMessage = (data: {
+  userId: number;
+  connected: boolean;
+  /** The change's number in the game (connectionSeqKey): a client drops one older than the last it took */
+  seq: number;
+  /** For a player who left: how long ago, and how long from leaving until the win can be claimed */
+  goneForMs?: number;
+  claimAfterMs?: number;
+}) => ({ type: "player_connection", data });
+
 const notFound = () => new AppError("Game not found", "GAME_NOT_FOUND", 404);
+const claimTooEarly = () =>
+  new AppError("Your opponent hasn't been away long enough yet", "CLAIM_TOO_EARLY", 409);
+const opponentConnected = () => new AppError("Your opponent is back at the board", "OPPONENT_CONNECTED", 409);
 const gameOver = () => new AppError("The game is over", "GAME_OVER", 409);
 // Bot games are played in the browser and stored once finished; there is
 // nothing live about them (no moves, clock or rematch here)
@@ -199,7 +256,12 @@ export class LiveGameService {
     void this.sendSpectatorCount(gameId);
   });
 
-  private async run(gameId: number, fn: (tx: TxClient, game: LiveGame, fx: TxEffects) => Promise<void>) {
+  private async run(
+    gameId: number,
+    fn: (tx: TxClient, game: LiveGame, fx: TxEffects) => Promise<void>,
+    /** `arrivingUserId`: the player whose (re)connect this is; they aren't marked away if it resumes the game */
+    options: { arrivingUserId?: number } = {}
+  ) {
     const fx: TxEffects = {
       out: [],
       staleStats: [],
@@ -210,6 +272,7 @@ export class LiveGameService {
       timedMatches: [],
       droppedChallenges: [],
       startedPlayers: [],
+      resumed: [],
     };
     if (!Number.isSafeInteger(gameId) || gameId <= 0) throw notFound();
     const tx = await this.fastify.pg.connect();
@@ -268,6 +331,10 @@ export class LiveGameService {
     // The lobby gets the new standings (throttled; never throws)
     for (const { id, userIds } of fx.tournaments) this.fastify.tournaments.noteChanged(id, userIds);
     for (const { id, endsAt } of fx.timedMatches) this.fastify.series.scheduleNextGame(id, endsAt);
+    // Before the caller goes on: a claim right after a resume must see the restarted waits
+    for (const game of fx.resumed) {
+      if (!fx.ended.includes(game.id)) await this.restartAbsences(game, options.arrivingUserId);
+    }
     await this.fastify.challenges.notifyDropped(fx.droppedChallenges, fx.startedPlayers);
   }
 
@@ -288,6 +355,7 @@ export class LiveGameService {
     };
     await gameRepository.resume(tx, game.id, resumed);
     fx.deadlines.push({ gameId: game.id, at: resumed.deadlineAt });
+    fx.resumed.push(game);
     this.fastify.log.info({ gameId: game.id, shiftMs: shift }, "Resumed a paused game");
     return { ...game, ...resumed, pausedAt: null };
   }
@@ -307,6 +375,315 @@ export class LiveGameService {
       if (!current?.delete(handle)) return;
       if (current.size === 0) this.playerSockets.delete(gameId);
     };
+  }
+
+  /**
+   * Marks a player as away from a game from now, with the change's number.
+   * Unless `restart`, a mark already there stands (a second socket closing
+   * later, or a second server noticing, doesn't restart the wait): `goneAt`
+   * is then the earlier moment, and `marked` false.
+   */
+  private async markGone(
+    gameId: number,
+    userId: number,
+    { restart = false } = {}
+  ): Promise<{ marked: boolean; goneAt: number; seq: number }> {
+    const now = Date.now();
+    const key = goneKey(gameId, userId);
+    const expiration = { type: "PX", value: GONE_TTL_MS } as const;
+    const [set, stored, seq] = (await this.fastify.redis
+      .multi()
+      .set(key, String(now), restart ? { expiration } : { condition: "NX", expiration })
+      .get(key)
+      .incr(connectionSeqKey(gameId))
+      .pExpire(connectionSeqKey(gameId), GONE_TTL_MS)
+      .exec()) as unknown as [string | null, string | null, number, unknown];
+    const goneAt = Number(stored);
+    return { marked: set !== null, goneAt: Number.isFinite(goneAt) ? goneAt : now, seq };
+  }
+
+  /** Removes a player's gone mark, with the change's number. `wasGone`: there was one. */
+  private async clearGone(gameId: number, userId: number): Promise<{ wasGone: boolean; seq: number }> {
+    const [deleted, seq] = (await this.fastify.redis
+      .multi()
+      .del(goneKey(gameId, userId))
+      .incr(connectionSeqKey(gameId))
+      .pExpire(connectionSeqKey(gameId), GONE_TTL_MS)
+      .exec()) as unknown as [number, number, unknown];
+    return { wasGone: deleted > 0, seq };
+  }
+
+  /** Tells everyone on the game that a player is away, and since when. */
+  private publishGone(gameId: number, userId: number, time: number, mark: { goneAt: number; seq: number }) {
+    return this.hub.publish(
+      topics.game(gameId),
+      playerConnectionMessage({
+        userId,
+        connected: false,
+        seq: mark.seq,
+        goneForMs: Math.max(0, Date.now() - mark.goneAt),
+        claimAfterMs: claimAfterMs(time),
+      })
+    );
+  }
+
+  /**
+   * Whether the player has a socket on the game on this server. Known
+   * without Redis, so it holds even when the socket couldn't be added to
+   * the players set (Redis failing as they connected).
+   */
+  private hasSocketHere(gameId: number, userId: number): boolean {
+    for (const handle of this.playerSockets.get(gameId) ?? []) {
+      if (handle.userId === userId) return true;
+    }
+    return false;
+  }
+
+  private async isAtBoard(gameId: number, userId: number): Promise<boolean> {
+    if (this.hasSocketHere(gameId, userId)) return true;
+    return (await this.hub.memberUserIds(playersKey(gameId))).includes(userId);
+  }
+
+  /**
+   * Marks a player as away and tells everyone, unless they turn out to be
+   * at the board: one who connected while the mark was being written may
+   * have found no mark to remove, so it is looked at again after the write
+   * and taken back. (A return that slips in after that second look has a
+   * higher number than the mark, so clients keep it whichever message
+   * arrives last.) Without `restart` a mark already there stands and
+   * nothing is said. True if the player is now newly marked.
+   */
+  private async noteGone(gameId: number, userId: number, time: number, { restart = false } = {}): Promise<boolean> {
+    const mark = await this.markGone(gameId, userId, { restart });
+    if (await this.isAtBoard(gameId, userId)) {
+      const { wasGone, seq } = await this.clearGone(gameId, userId);
+      // A mark from before this call, on a player who is here: the others
+      // were told they left and never that they came back
+      if (!mark.marked && wasGone) {
+        await this.hub.publish(topics.game(gameId), playerConnectionMessage({ userId, connected: true, seq }));
+      }
+      return false;
+    }
+    if (mark.marked) await this.publishGone(gameId, userId, time, mark);
+    return mark.marked;
+  }
+
+  /**
+   * A player's socket on a game in progress has just been added to the
+   * game's players set (playersKey): they are at the board. If the others
+   * had been told they left, they hear that they are back. Throws if Redis
+   * fails: the mark may still be there, and the caller tries again.
+   */
+  async playerCameBack(gameId: number, userId: number): Promise<void> {
+    const { wasGone, seq } = await this.clearGone(gameId, userId);
+    if (!wasGone) return;
+    await this.hub
+      .publish(topics.game(gameId), playerConnectionMessage({ userId, connected: true, seq }))
+      .catch((err) => this.fastify.log.error({ err, gameId }, "Failed to publish a player's return"));
+  }
+
+  /**
+   * A player's socket on a game in progress closed. If it was their last
+   * one (another tab keeps them at the board), the moment is recorded and
+   * everyone on the game hears it: from then the opponent may claim the win
+   * once `claimAfterMs(time)` has passed (see claimWin). `time` is the
+   * game's starting clock. Not called when this server shuts down (the hub
+   * skips onDetach then): a restart isn't the player leaving; see
+   * restartAbsences and noteAbsentPlayers for those. Never throws.
+   */
+  async playerLeft(gameId: number, userId: number, time: number): Promise<void> {
+    try {
+      if (await this.isAtBoard(gameId, userId)) return;
+      // The game may have ended on another server, which this one hasn't
+      // heard yet (forgetEndedGames): leaving a finished game is nothing
+      const found = await gameRepository.findDeadline(this.fastify.pg, gameId);
+      if (!found || found.status !== "in_progress") return;
+      // From now, whatever mark was there: they had a socket until this
+      // moment, so an older one was never true (a return that couldn't be
+      // recorded)
+      await this.noteGone(gameId, userId, time, { restart: true });
+    } catch (err) {
+      this.fastify.log.error({ err, gameId }, "Failed to note a player leaving");
+    }
+  }
+
+  /**
+   * After a game's pause for a shutdown ended: the wait before a claim
+   * starts over, from now, for each player who isn't at the board. The time
+   * the server was away must not count towards it, and a player whose
+   * socket the old server closed was never marked (the hub skips onDetach
+   * on shutdown), so without this one who never returns could not be
+   * claimed against at all. `arrivingUserId` is connecting right now (their
+   * connect is what resumed the game). Not before both sides have moved:
+   * nothing can be claimed yet, and a player who hasn't opened the game
+   * hasn't left it. Never throws.
+   */
+  private async restartAbsences(game: LiveGame, arrivingUserId?: number): Promise<void> {
+    if (!bothPlayersMoved(game)) return;
+    try {
+      for (const userId of [game.whiteId, game.blackId]) {
+        if (userId === arrivingUserId) continue;
+        await this.noteGone(game.id, userId, game.time, { restart: true });
+      }
+    } catch (err) {
+      this.fastify.log.error({ err, gameId: game.id }, "Failed to restart the players' absences");
+    }
+  }
+
+  /**
+   * Marks players who are gone without a server having seen them leave: a
+   * server that crashed takes its sockets with it and runs no onDetach, and
+   * its entries in the players set stop counting once its liveness key
+   * expires. For each game with one player's socket here and not the
+   * other's, the other is looked up; absent and unmarked, in a game where
+   * both sides have moved, they are marked away from now and everyone is
+   * told. Before that a missing opponent has usually just not opened the
+   * game yet (and the first-move deadline deals with one who never does).
+   * Games with both players here cost nothing, and the games are only
+   * read from the database when one has a player missing. Run by the clock
+   * sweep (src/jobs.ts). Never throws.
+   */
+  async noteAbsentPlayers(): Promise<void> {
+    const missing: { gameId: number; userId: number; time: number }[] = [];
+    for (const [gameId, handles] of this.playerSockets) {
+      // Every socket here names the game's other player: one check per player missing
+      const others = new Map([...handles].map((handle) => [handle.opponentId, handle.time]));
+      for (const [userId, time] of others) {
+        try {
+          if (!(await this.isAtBoard(gameId, userId))) missing.push({ gameId, userId, time });
+        } catch (err) {
+          this.fastify.log.error({ err, gameId }, "Failed to check for an absent player");
+        }
+      }
+    }
+    if (missing.length === 0) return;
+    try {
+      const started = new Set(
+        await gameRepository.findClockRunningIds(this.fastify.pg, [...new Set(missing.map((m) => m.gameId))])
+      );
+      for (const { gameId, userId, time } of missing) {
+        if (started.has(gameId)) await this.noteGone(gameId, userId, time);
+      }
+    } catch (err) {
+      this.fastify.log.error({ err }, "Failed to note absent players");
+    }
+  }
+
+  /**
+   * The players of a game in progress who are away from it right now, with
+   * how long they have been gone, for a client (re)connecting, and the
+   * number of the last change this reflects (read with the marks, in one
+   * command). A player marked gone who has a socket on the game after all
+   * isn't listed.
+   */
+  async awayPlayers(
+    gameId: number,
+    playerIds: readonly number[]
+  ): Promise<{ away: { userId: number; goneForMs: number }[]; seq: number }> {
+    const values = await this.fastify.redis.mGet([
+      ...playerIds.map((id) => goneKey(gameId, id)),
+      connectionSeqKey(gameId),
+    ]);
+    const marks = values.slice(0, playerIds.length);
+    const seq = Number(values[playerIds.length] ?? 0) || 0;
+    if (marks.every((mark) => mark === null)) return { away: [], seq };
+    const here = new Set(await this.hub.memberUserIds(playersKey(gameId)));
+    const now = Date.now();
+    const away = playerIds.flatMap((userId, i) => {
+      const goneAt = Number(marks[i]);
+      return marks[i] !== null && Number.isFinite(goneAt) && !here.has(userId) && !this.hasSocketHere(gameId, userId)
+        ? [{ userId, goneForMs: Math.max(0, now - goneAt) }]
+        : [];
+    });
+    return { away, seq };
+  }
+
+  /**
+   * Claims the win against an opponent who left the game: they have had no
+   * socket on it for claimAfterMs. Only once both sides have moved (before
+   * that the game can be aborted, and a player who never shows up loses it
+   * to the first-move deadline). A flag that has already fallen decides the
+   * game instead.
+   *
+   * Whether the opponent is away is read under the game's lock, so a move
+   * of theirs can't land between that read and the result: they either
+   * moved first (and are then seen to be back) or the game is already over
+   * when their move arrives. Their being away is refused when:
+   * - they have a socket on the game: on this server (known without Redis,
+   *   so also when it couldn't be registered there), or on any server by
+   *   the players set;
+   * - they made the last move after they were marked (a return that was
+   *   never recorded): the mark is dropped;
+   * - the game is paused for a shutdown, or was until this claim: the wait
+   *   starts over when it resumes (restartAbsences);
+   * - nobody saw them leave (a crashed server): they are marked now, and
+   *   the wait starts.
+   */
+  async claimWin(gameId: number, userId: number): Promise<void> {
+    // A plain read first: nothing is locked for someone who isn't playing
+    const found = await gameRepository.findDeadline(this.fastify.pg, gameId);
+    if (!found) throw notFound();
+    if (found.status !== "in_progress") throw gameOver();
+    const opponentId =
+      found.whiteId === userId ? found.blackId : found.blackId === userId ? found.whiteId : null;
+    if (opponentId === null) throw notAPlayer();
+    // Resumed in a transaction of its own, so the restarted waits are in
+    // place (run awaits them) before the claim is looked at
+    if (found.pausedAt && !this.shuttingDown) await this.run(gameId, async () => {});
+    try {
+      await this.run(gameId, async (tx, game, fx) => {
+        if (game.status !== "in_progress") throw gameOver();
+        const color = colorOf(game, userId);
+        if (!color) throw notAPlayer();
+        if (!bothPlayersMoved(game)) {
+          throw new AppError("The win can't be claimed before both sides have moved", "CLAIM_NOT_ALLOWED", 409);
+        }
+        if (game.pausedAt || fx.resumed.length > 0) throw claimTooEarly();
+        const now = Date.now();
+        if (isPastDeadline(game, now)) {
+          await this.endAtDeadline(tx, game, now, fx);
+          return;
+        }
+        const [mark, here] = await Promise.all([
+          this.fastify.redis.get(goneKey(gameId, opponentId)),
+          this.hub.memberUserIds(playersKey(gameId)),
+        ]);
+        // A socket on this server counts whether or not Redis knows of it
+        if (this.hasSocketHere(gameId, opponentId) || here.includes(opponentId)) {
+          // A mark on a player who is here was never taken back: now it is, for everyone
+          if (mark !== null) await this.playerCameBack(gameId, opponentId);
+          throw opponentConnected();
+        }
+        if (mark === null) {
+          await this.noteGone(gameId, opponentId, game.time);
+          throw claimTooEarly();
+        }
+        const goneAt = Number(mark);
+        // The claimer is to move, so the last move was the opponent's
+        const opponentMovedSince =
+          activeColor(game.numMoves) === color && clockOf(game).lastMoveAt > goneAt;
+        if (opponentMovedSince) {
+          await this.playerCameBack(gameId, opponentId);
+          throw opponentConnected();
+        }
+        if (!(now - goneAt >= claimAfterMs(game.time))) throw claimTooEarly();
+        const clock = remainingAt(clockOf(game), now);
+        await this.end(tx, game, { result: winFor(color), reason: "abandonment" }, clock, fx);
+      });
+    } catch (error) {
+      if (error instanceof AppError && error.code === "OPPONENT_CONNECTED") {
+        // The claimer's screen is behind (a message lost): correct it, with
+        // the current number so it isn't taken for an old change
+        const seq = Number(await this.fastify.redis.get(connectionSeqKey(gameId)).catch(() => null)) || 0;
+        await this.hub
+          .publish(
+            topics.gameUser(gameId, userId),
+            playerConnectionMessage({ userId: opponentId, connected: true, seq })
+          )
+          .catch(() => {});
+      }
+      throw error;
+    }
   }
 
   /** Games with a player's socket on this instance (for tests and logs). */
@@ -495,7 +872,7 @@ export class LiveGameService {
     // Only a game whose deadline has passed needs the locking transaction
     if (resume || isPastDeadline(game, Date.now())) {
       // The resume is run's safety net
-      if (resume) await this.run(gameId, async () => {});
+      if (resume) await this.run(gameId, async () => {}, { arrivingUserId: viewerId });
       await this.resolveDeadline(gameId);
       game = await gameRepository.findById(this.fastify.pg, gameId);
       if (!game || !isLiveGame(game)) throw notFound();

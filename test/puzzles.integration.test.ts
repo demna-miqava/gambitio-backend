@@ -315,4 +315,64 @@ describe("puzzles", { skip: !integrationEnabled && "TEST_POSTGRES_URL / TEST_RED
     // ...and only that: the game stats stay cached
     assert.equal(await app.redis.hGet(`stats:${user.id}`, "summary"), gameStats);
   });
+  describe("streak", () => {
+    const streak = async (tz?: string) => {
+      const res = await app.inject({
+        method: "GET",
+        url: `/api/puzzles/streak${tz ? `?tz=${encodeURIComponent(tz)}` : ""}`,
+        headers: { authorization: `Bearer ${user.clerkId}` },
+      });
+      return { status: res.statusCode, body: res.json() };
+    };
+    /** Marks seed puzzles solved, each at noon UTC this many days ago */
+    const solvedDaysAgo = async (...daysAgo: number[]) => {
+      for (const [i, ago] of daysAgo.entries()) {
+        await app.pg.query(
+          `INSERT INTO solved_puzzles ("userId", "puzzleId", "solvedAt")
+           VALUES ($1, $2, date_trunc('day', now() AT TIME ZONE 'UTC') AT TIME ZONE 'UTC'
+             - make_interval(days => $3) + interval '12 hours')`,
+          [user.id, `seed0${i + 1}`, ago]
+        );
+      }
+    };
+
+    test("no solved puzzle: no streak", async () => {
+      assert.deepEqual((await streak()).body, { days: 0, solvedToday: false });
+    });
+
+    test("counts the days in a row up to today, and stops at a day without a solve", async () => {
+      // Two today's (one at noon today, which may be later than now: still today)
+      await solvedDaysAgo(0, 0, 1, 2, 4);
+      assert.deepEqual((await streak()).body, { days: 3, solvedToday: true });
+    });
+
+    test("a day not solved yet doesn't end the streak; a missed day does", async () => {
+      await solvedDaysAgo(1, 2);
+      assert.deepEqual((await streak()).body, { days: 2, solvedToday: false });
+      await app.pg.query(`DELETE FROM solved_puzzles`);
+      await solvedDaysAgo(2, 3);
+      assert.deepEqual((await streak()).body, { days: 0, solvedToday: false });
+    });
+
+    test("a day is the player's day, not UTC's", async () => {
+      // A zone where it is just past midnight now: a puzzle solved 90
+      // minutes ago was solved yesterday there, and today in a zone where it
+      // is around noon
+      const hour = new Date().getUTCHours();
+      const midnight = hour <= 12 ? `Etc/GMT+${hour}` : `Etc/GMT-${24 - hour}`;
+      const noon = hour <= 12 ? `Etc/GMT-${12 - hour}` : `Etc/GMT+${hour - 12}`;
+      await app.pg.query(
+        `INSERT INTO solved_puzzles ("userId", "puzzleId", "solvedAt") VALUES ($1, 'seed01', now() - interval '90 minutes')`,
+        [user.id]
+      );
+      assert.deepEqual((await streak(midnight)).body, { days: 1, solvedToday: false });
+      assert.deepEqual((await streak(noon)).body, { days: 1, solvedToday: true });
+    });
+
+    test("an unknown time zone is refused; an alias is fine", async () => {
+      assert.equal((await streak("Nope/Zone")).status, 400);
+      assert.equal((await streak("+05:00")).status, 400);
+      assert.equal((await streak("Asia/Calcutta")).status, 200);
+    });
+  });
 });

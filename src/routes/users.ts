@@ -14,6 +14,10 @@ import { AppError } from "../errors/AppError.js";
 // Capped at Postgres' integer max: a larger id would be a 500, not a 404
 const userIdParams = z.object({ userId: z.coerce.number().int().positive().max(2_147_483_647) });
 const friendsQuery = paginationSchema.extend({ q: z.string().max(100).optional() });
+/** Usernames are letters, digits and underscores: anything else finds nobody, so it isn't looked up */
+const searchQuery = z.object({ q: z.string().trim().min(1).max(30) });
+/** Players a search shows at most */
+const SEARCH_LIMIT = 6;
 const statsQuery = z.object({
   days: z.enum(["30", "90", "365", "all-time"]).default("all-time"),
   variant: z.enum(["all", "bullet", "blitz", "rapid"]).default("all"),
@@ -25,6 +29,9 @@ const statsQuery = z.object({
  * how fast one account can walk through every profile.
  */
 const heavy = { rateLimit: { max: 60, timeWindow: "1 minute" } };
+
+/** The longest page that can come with each game's moves (?moves=true) */
+const MOVES_PAGE_LIMIT = 20;
 
 const userNotFound = () => new AppError("User not found", "USER_NOT_FOUND", 404);
 
@@ -76,6 +83,22 @@ export async function userRoutes(fastify: FastifyInstance) {
   });
 
   /**
+   * GET /users/search?q=name - Players by name (signed-in users): the exact
+   * match first, then names starting with `q`, then names containing it.
+   * Friends are included and marked. For the search field, which asks as
+   * the player types.
+   */
+  fastify.get(
+    "/users/search",
+    { preHandler: authMiddleware, config: { rateLimit: { max: 120, timeWindow: "1 minute" } } },
+    async (request) => {
+      const { q } = searchQuery.parse(request.query);
+      if (!/^[a-zA-Z0-9_]+$/.test(q)) return { data: [] };
+      return { data: await userRepository.search(request.user!.id, q, SEARCH_LIMIT) };
+    }
+  );
+
+  /**
    * GET /users/:userId - Profile (signed-in users)
    */
   fastify.get("/users/:userId", { preHandler: authMiddleware, config: heavy }, async (request) => {
@@ -118,8 +141,11 @@ export async function userRoutes(fastify: FastifyInstance) {
    */
   fastify.get("/users/:userId/games", { preHandler: authMiddleware, config: heavy }, async (request) => {
     const { userId } = userIdParams.parse(request.params);
-    const { page, limit, opponent, ...filters } = gameHistoryQuery.parse(request.query);
-    if (opponent === undefined) return gameService.getGamesByUserId(userId, page, limit, filters);
+    const { page, limit, opponent, moves, ...filters } = gameHistoryQuery.parse(request.query);
+    // Each game with what the signed-in player's own review of it came to,
+    // and its moves when asked for (a short page only)
+    const extras = { viewerId: request.user!.id, moves: moves === true && limit <= MOVES_PAGE_LIMIT };
+    if (opponent === undefined) return gameService.getGamesByUserId(userId, page, limit, filters, extras);
     // By id: names on old games are as they were then. Found through the
     // unique index on lower(username), never a scan of users
     const found = await userRepository.findByUsername(opponent);
@@ -127,7 +153,7 @@ export async function userRoutes(fastify: FastifyInstance) {
       return { data: [], pagination: { page, limit, total: 0, totalPages: 0 }, opponent: null };
     }
     return {
-      ...(await gameService.getGamesByUserId(userId, page, limit, { ...filters, opponentId: found.id })),
+      ...(await gameService.getGamesByUserId(userId, page, limit, { ...filters, opponentId: found.id }, extras)),
       opponent: { id: found.id, username: found.username },
     };
   });

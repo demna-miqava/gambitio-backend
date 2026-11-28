@@ -149,4 +149,47 @@ describe("matchmaking races", { skip: !integrationEnabled && "TEST_POSTGRES_URL 
     assert.equal(withdrawn.reason, "playing");
     assert.equal((await app.pg.query(`SELECT 1 FROM challenges`)).rowCount, 0);
   });
+  test("a casual search is only paired with another casual search, for an unrated game", async () => {
+    const casual = (clerkId: string) => open("/matchmaking?time=60&increment=0&rated=false", clerkId);
+    const a = await createUser(app, "alice");
+    const b = await createUser(app, "bobby");
+    const c = await createUser(app, "carol");
+    const sa = await casual(a.clerkId);
+    assert.equal((await sa.next("searching")).data.rated, false);
+    // A rated search in the same time control and rating range
+    const sb = await search(b.clerkId);
+    assert.equal((await sb.next("searching")).data.rated, true);
+    await app.matchmaking.sweep();
+    await sa.none("match_found");
+    await sb.none("match_found", 50);
+    assert.deepEqual(await queued(), [a.id, b.id]);
+
+    const sc = await casual(c.clerkId);
+    const [found] = await Promise.all([sa.next("match_found"), sc.next("match_found")]);
+    await sb.none("match_found", 100);
+    const { rows } = await app.pg.query<{ rated: boolean; whiteId: number; blackId: number }>(
+      `SELECT rated, "whiteId", "blackId" FROM games WHERE id = $1`,
+      [found.data.gameId]
+    );
+    assert.equal(rows[0]!.rated, false);
+    assert.deepEqual([rows[0]!.whiteId, rows[0]!.blackId].sort(), [a.id, c.id].sort());
+    assert.deepEqual(await queued(), [b.id]);
+  });
+
+  test("searching again as casual replaces a rated search", async () => {
+    const a = await createUser(app, "alice");
+    const s1 = await search(a.clerkId);
+    await s1.next("searching");
+    const s2 = await open("/matchmaking?time=60&increment=0&rated=false", a.clerkId);
+    await s2.next("searching");
+    const { rows } = await app.pg.query<{ rated: boolean }>(`SELECT rated FROM matchmaking`);
+    assert.deepEqual(rows, [{ rated: false }]);
+  });
+
+  test("an unknown rated value is refused", async () => {
+    const a = await createUser(app, "alice");
+    const s = await open("/matchmaking?time=60&increment=0&rated=maybe", a.clerkId);
+    assert.equal((await s.next("error")).data.code, "INVALID_TIME_CONTROL");
+    assert.deepEqual(await queued(), []);
+  });
 });

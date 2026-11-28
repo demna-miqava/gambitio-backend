@@ -190,6 +190,21 @@ export class GameService {
     return game ? toGameResponse(game) : null;
   }
 
+  /**
+   * Saves what the player's computer review of one of their own finished
+   * games came to: PUT /games/:id/review. See migration 049 for why it is
+   * theirs alone.
+   */
+  async saveReview(
+    gameId: number,
+    userId: number,
+    accuracy: { white: number | null; black: number | null }
+  ): Promise<void> {
+    if (!(await gameRepository.saveReview(this.fastify.pg, userId, gameId, accuracy))) {
+      throw new AppError("Game not found", "GAME_NOT_FOUND", 404);
+    }
+  }
+
   /** The game behind a share link, for anyone: GET /shared-games/:token. */
   async getSharedGame(token: string): Promise<GameResponse | null> {
     const game = await gameRepository.findByShareToken(this.fastify.pg, token);
@@ -234,7 +249,9 @@ export class GameService {
     userId: number,
     page: number = 1,
     limit: number = 10,
-    filters: GameHistoryFilters = {}
+    filters: GameHistoryFilters = {},
+    /** The player reading the list (their own reviews are added), and whether each game's moves are wanted */
+    extras?: { viewerId: number; moves: boolean }
   ): Promise<PaginatedGamesResponse> {
     const normalizedPage = Math.max(1, page);
     const normalizedLimit = Math.min(Math.max(1, limit), 100);
@@ -251,8 +268,25 @@ export class GameService {
     if (normalizedPage === 1 && games.length < normalizedLimit) total = games.length;
     else if (filtered) total = await gameRepository.countFilteredByUserId(this.fastify.pg, userId, filters);
     else total = await gameRepository.countByUserId(this.fastify.pg, userId);
+    const more = extras
+      ? await gameRepository.findListExtras(
+          this.fastify.pg,
+          games.map((g) => g.id),
+          extras.viewerId,
+          extras.moves
+        )
+      : null;
     return {
-      data: games.map(toGameListItem),
+      data: games.map((game) => {
+        const item = toGameListItem(game);
+        if (!more) return item;
+        const extra = more.get(game.id);
+        return {
+          ...item,
+          accuracy: extra?.reviewed ? { white: extra.whiteAccuracy, black: extra.blackAccuracy } : null,
+          ...(extras!.moves && { pgn: extra?.pgn ?? null }),
+        };
+      }),
       pagination: {
         page: normalizedPage,
         limit: normalizedLimit,

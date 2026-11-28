@@ -193,6 +193,7 @@ export class UserService {
     await tx.query(`DELETE FROM user_settings WHERE "userId" = $1`, id);
     await tx.query(`DELETE FROM solved_puzzles WHERE "userId" = $1`, id);
     await tx.query(`DELETE FROM puzzle_attempts WHERE "userId" = $1`, id);
+    await tx.query(`DELETE FROM game_reviews WHERE "userId" = $1`, id);
     await tx.query(`DELETE FROM repertoire_lines WHERE "userId" = $1`, id);
     await tx.query(`DELETE FROM endgame_progress WHERE "userId" = $1`, id);
     await tx.query(`DELETE FROM coordinate_bests WHERE "userId" = $1`, id);
