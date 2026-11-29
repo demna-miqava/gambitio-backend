@@ -104,7 +104,7 @@ test("one idle tab doesn't make the sweeps query the database", async (t) => {
     assert.equal(calls.tournaments, 0, "no tournament tick");
     assert.equal(calls.timed, 0, "no timed match sweep");
     assert.equal(calls.duels, 0, "no puzzle duel sweep");
-    // 37 minutes in: once, at the half hour
+    // 37 minutes in: once, soon after the start (its pace is in jobsStartup.test.ts)
     assert.equal(calls.series, 1, "the series sweep runs only every half hour");
 
     // A live game, or another instance: the clock sweep runs

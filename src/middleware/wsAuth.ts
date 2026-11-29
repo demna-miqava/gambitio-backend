@@ -1,4 +1,5 @@
 import type { FastifyReply, FastifyRequest } from "fastify";
+import { originChecker, type Config } from "../config.js";
 
 export interface WsAuthResult {
   id: number;
@@ -11,6 +12,15 @@ declare module "fastify" {
   interface FastifyRequest {
     wsUser?: WsAuthResult;
   }
+}
+
+const originCheckers = new WeakMap<Config, (origin: string) => boolean>();
+
+/** originChecker for the app's configuration, built once per app. */
+function allowsOrigin(config: Config, origin: string): boolean {
+  let allows = originCheckers.get(config);
+  if (!allows) originCheckers.set(config, (allows = originChecker(config)));
+  return allows(origin);
 }
 
 /** Open sockets one user may hold on one server instance (tabs × socket types). */
@@ -61,6 +71,14 @@ export async function wsAuthHook(request: FastifyRequest, reply: FastifyReply) {
       .status(426)
       .header("upgrade", "websocket")
       .send({ error: "WebSocket upgrade required", code: "UPGRADE_REQUIRED" });
+  }
+  // A browser names the page that opens the socket. The session token
+  // already proves the page is ours (its azp is checked against the same
+  // list), so this only turns away other sites' pages a step earlier.
+  // Clients that send no Origin (not browsers) are not affected.
+  const origin = request.headers.origin;
+  if (typeof origin === "string" && !allowsOrigin(request.server.config, origin)) {
+    return reply.status(403).send({ error: "Origin not allowed", code: "ORIGIN_NOT_ALLOWED" });
   }
   const token = wsHandshakeToken(request.headers);
   const clerkId = token ? await request.server.authProvider.verifyToken(token) : null;

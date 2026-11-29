@@ -13,9 +13,11 @@ import { AppError } from "../errors/AppError.js";
 
 // Capped at Postgres' integer max: a larger id would be a 500, not a 404
 const userIdParams = z.object({ userId: z.coerce.number().int().positive().max(2_147_483_647) });
-const friendsQuery = paginationSchema.extend({ q: z.string().max(100).optional() });
+// Postgres text can't hold a NUL: refused here, or the query fails
+const NO_NUL = /^[^\u0000]*$/;
+const friendsQuery = paginationSchema.extend({ q: z.string().max(100).regex(NO_NUL).optional() });
 /** Usernames are letters, digits and underscores: anything else finds nobody, so it isn't looked up */
-const searchQuery = z.object({ q: z.string().trim().min(1).max(30) });
+const searchQuery = z.object({ q: z.string().trim().min(1).max(30).regex(NO_NUL) });
 /** Players a search shows at most */
 const SEARCH_LIMIT = 6;
 const statsQuery = z.object({

@@ -76,8 +76,17 @@ export class TableGameService {
     }
 
     // Counted before the replay, so the cap also bounds the work spent on
-    // uploads that turn out to be invalid (as for bot games)
-    const allowed = await withinLimit(this.fastify.redis, `tablegames:saved:${userId}`, TABLE_GAMES_PER_DAY, 24 * 60 * 60);
+    // uploads that turn out to be invalid (as for bot games). If Redis
+    // can't be reached the game is saved anyway, as a bot game is
+    const allowed = await withinLimit(
+      this.fastify.redis,
+      `tablegames:saved:${userId}`,
+      TABLE_GAMES_PER_DAY,
+      24 * 60 * 60
+    ).catch((err) => {
+      this.fastify.log.warn({ err }, "Table game save limit unavailable");
+      return true;
+    });
     if (!allowed) {
       throw new AppError("You've saved a lot of table games today. Try again tomorrow.", "TABLE_GAME_LIMIT", 429);
     }
@@ -231,6 +240,13 @@ export class TableGameService {
    */
   async confirm(userId: number, gameId: number): Promise<void> {
     const recorderId = await this.fastify.pg.transact(async (tx) => {
+      // Their own row before the request, the order a block and an account
+      // deletion take the two in. Not for an account that is gone
+      const { rows: live } = await tx.query(
+        `SELECT 1 FROM users WHERE id = $1 AND "clerkId" IS NOT NULL FOR NO KEY UPDATE`,
+        [userId]
+      );
+      if (live.length === 0) throw requestNotFound();
       const { rows } = await tx.query<{ recorderId: number; color: PlayerColor; time: number }>(
         `SELECT r."recorderId", r.color, g.time FROM table_game_requests r
          JOIN games g ON g.id = r."gameId"
@@ -251,12 +267,14 @@ export class TableGameService {
         [userId]
       );
       const side = request.color === "white" ? "white" : "black";
-      await tx.query(
+      const { rowCount } = await tx.query(
         `UPDATE games SET "${side}Id" = $2, "${side}Username" = $3, "${side}AvatarUrl" = $4, "${side}Rating" = $5,
            "winnerId" = CASE WHEN result = '${side}_win' THEN $2 ELSE "winnerId" END
          WHERE id = $1 AND "tableGame" AND "${side}Id" IS NULL`,
         [gameId, userId, me[0]!.username, me[0]!.avatarUrl, me[0]!.rating]
       );
+      // Their side was taken already: nothing to confirm, and nothing counted
+      if (!rowCount) throw requestNotFound();
       await tx.query(`DELETE FROM table_game_requests WHERE "gameId" = $1`, [gameId]);
       return request.recorderId;
     });
@@ -279,8 +297,8 @@ export class TableGameService {
     await this.announce(userId, rows[0].recorderId, gameId, false);
   }
 
-  /** Both players' other tabs: the request is answered (the inbox and history refresh). */
-  private async announce(friendId: number, recorderId: number, gameId: number, confirmed: boolean) {
+  /** Both players' other tabs: the request is answered (the inbox and history refresh). Never throws. */
+  async announce(friendId: number, recorderId: number, gameId: number, confirmed: boolean) {
     const message = { type: "table_game_answered", data: { gameId, confirmed } };
     for (const id of [friendId, recorderId]) {
       await this.hub

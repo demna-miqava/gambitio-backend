@@ -15,7 +15,7 @@ import type {
 import { pairKey, tournamentRepository } from "../repositories/tournamentRepository.js";
 import { lastPairingMs, outcomeFor, pairArena, scoreGame } from "../game/arena.js";
 import type { GameResult } from "../game/engine.js";
-import { chatLength, stripInvisibleText } from "../game/chatText.js";
+import { chatLength, cleanChatText, stripInvisibleText } from "../game/chatText.js";
 import { topics, type RealtimeHub } from "../realtime/hub.js";
 import {
   announceGameStart,
@@ -315,7 +315,10 @@ export class TournamentService {
   async create(userId: number, input: CreateTournamentInput, now = new Date()): Promise<TournamentState> {
     const name = cleanTournamentName(input.name);
     const length = chatLength(name);
-    if (length < TOURNAMENT_LIMITS.nameMin || length > TOURNAMENT_LIMITS.nameMax) {
+    // Long enough isn't enough: joiners and variation selectors count as
+    // characters and show nothing (chat refuses a message of only those)
+    const visible = cleanChatText(name).ok;
+    if (length < TOURNAMENT_LIMITS.nameMin || length > TOURNAMENT_LIMITS.nameMax || !visible) {
       throw new AppError(
         `The name must be ${TOURNAMENT_LIMITS.nameMin} to ${TOURNAMENT_LIMITS.nameMax} characters`,
         "INVALID_TOURNAMENT_NAME",
@@ -328,6 +331,38 @@ export class TournamentService {
     // "Now", or a time that passed while the form was open, is now
     const startsAt = new Date(Math.max(input.startsAt.getTime(), now.getTime()));
     const endsAt = new Date(startsAt.getTime() + input.minutes * 60_000);
+
+    const alreadyOpen = () =>
+      new AppError(
+        "You already have a tournament that is open. It has to finish, or be cancelled, first.",
+        "TOURNAMENT_LIMIT",
+        409
+      );
+    // Said before this one is counted, so asking again while one is open
+    // doesn't use up the day's count (two at once: the index, below)
+    if (await tournamentRepository.hasOpenBy(this.fastify.pg, userId)) throw alreadyOpen();
+    // Counted before the transaction, so no row stays locked while Redis
+    // answers. Without Redis the limit is skipped rather than nobody being
+    // able to create one.
+    const countKey = `tournaments:created:${userId}`;
+    let counted = true;
+    const allowed = await withinLimit(
+      this.fastify.redis,
+      countKey,
+      TOURNAMENTS_PER_DAY.max,
+      TOURNAMENTS_PER_DAY.windowSeconds
+    ).catch((err) => {
+      this.fastify.log.warn({ err }, "Tournament creation limit unavailable");
+      counted = false;
+      return true;
+    });
+    if (!allowed) {
+      throw new AppError(
+        "You've created a lot of tournaments today. Try again tomorrow.",
+        "TOURNAMENT_RATE_LIMITED",
+        429
+      );
+    }
 
     let created: Tournament;
     try {
@@ -345,36 +380,17 @@ export class TournamentService {
         await tournamentRepository.join(tx, tournament.id, userId, null);
         // Not for an account that has just been deleted (see holdAccount)
         if (!(await tournamentRepository.holdAccount(tx, userId))) throw noAccount();
-        // Counted once the insert has got past the one-open-tournament
-        // index, so only tournaments that would exist count; over the limit
-        // this one is rolled back. Without Redis the limit is skipped
-        // rather than nobody being able to create one.
-        const allowed = await withinLimit(
-          this.fastify.redis,
-          `tournaments:created:${userId}`,
-          TOURNAMENTS_PER_DAY.max,
-          TOURNAMENTS_PER_DAY.windowSeconds
-        ).catch((err) => {
-          this.fastify.log.warn({ err }, "Tournament creation limit unavailable");
-          return true;
-        });
-        if (!allowed) {
-          throw new AppError(
-            "You've created a lot of tournaments today. Try again tomorrow.",
-            "TOURNAMENT_RATE_LIMITED",
-            429
-          );
-        }
         return tournament;
       });
     } catch (error) {
-      if (isUniqueViolation(error)) {
-        throw new AppError(
-          "You already have a tournament that is open. It has to finish, or be cancelled, first.",
-          "TOURNAMENT_LIMIT",
-          409
-        );
+      // Not created, so not counted either (two creates at once, one of
+      // them refused by the index)
+      if (counted) {
+        await this.fastify.redis
+          .decr(countKey)
+          .catch((err) => this.fastify.log.warn({ err }, "Failed to give back a tournament creation"));
       }
+      if (isUniqueViolation(error)) throw alreadyOpen();
       throw error;
     }
     this.watch(created);
@@ -518,6 +534,7 @@ export class TournamentService {
   /**
    * Starts a tournament whose time has come, if two players are in. With
    * fewer it waits START_GRACE_MS for a second one, then is called off.
+   * It runs its whole length from the moment it starts.
    * Returns the status it now has (null: not there, or another instance is
    * working on it).
    */
@@ -532,7 +549,7 @@ export class TournamentService {
       }
       const players = await tournamentRepository.countActive(tx, tournamentId);
       if (players >= TOURNAMENT_LIMITS.minPlayers && now.getTime() < tournament.endsAt.getTime()) {
-        await tournamentRepository.setStatus(tx, tournamentId, "running", now);
+        await tournamentRepository.start(tx, tournamentId, now);
         await tournamentRepository.queueActive(tx, tournamentId, now);
         changed = true;
         return "running" as const;

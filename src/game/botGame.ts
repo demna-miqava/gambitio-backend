@@ -32,7 +32,8 @@ const RESULT_TOKENS = new Set(["1-0", "0-1", "1/2-1/2", "*"]);
  * the text and without playing them: comments ({...} and ; to the end of
  * the line), variations ((...), nested), NAGs ($n), move numbers and the
  * result are skipped, as chess.js's loadPgn skips them. Throws on an
- * unclosed comment, tag or variation, or moves after the result.
+ * unclosed comment, tag or variation, a stray bracket, or moves after the
+ * result.
  */
 export function readPgn(pgn: string): { headers: Map<string, string>; sans: string[] } {
   const headers = new Map<string, string>();
@@ -85,6 +86,8 @@ export function readPgn(pgn: string): { headers: Map<string, string>; sans: stri
     } else {
       let end = i;
       while (end < n && !/[\s{}();[\]]/.test(pgn[end]!)) end++;
+      // A "}" or "]" that closes nothing, or a "[" inside a variation
+      if (end === i) throw notLegal();
       token(pgn.slice(i, end));
       i = end;
     }

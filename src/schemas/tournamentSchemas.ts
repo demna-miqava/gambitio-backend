@@ -18,7 +18,9 @@ export const createTournamentSchema = z
 
 export const listTournamentsQuery = z.object({
   status: z.enum(["open", "finished"]).default("open"),
-  page: z.coerce.number().int().min(1).max(10_000).default(1),
+  // A page is read by skipping the ones before it, so how far a request can
+  // go is bounded: 50,000 tournaments down at most
+  page: z.coerce.number().int().min(1).max(1_000).default(1),
   limit: z.coerce.number().int().min(1).max(50).default(20),
 });
 

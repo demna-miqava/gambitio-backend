@@ -75,26 +75,31 @@ export class RepertoireService {
     input: { color: PlayerColor; name: string; moves: string[] }
   ): Promise<RepertoireLine> {
     const moves = normalizeLine(input.moves);
-    const { rows: count } = await this.fastify.pg.query<{ n: string }>(
-      `SELECT COUNT(*) AS n FROM repertoire_lines WHERE "userId" = $1`,
-      [userId]
-    );
-    if (Number(count[0]!.n) >= MAX_LINES_PER_USER) {
-      throw new AppError(
-        `A repertoire can hold up to ${MAX_LINES_PER_USER} lines`,
-        "REPERTOIRE_FULL",
-        409
+    return this.fastify.pg.transact(async (tx) => {
+      // One at a time per player: lines saved at once would each count the
+      // others as not there yet and go past the limit together
+      await tx.query(`SELECT 1 FROM users WHERE id = $1 FOR NO KEY UPDATE`, [userId]);
+      const { rows: count } = await tx.query<{ n: string }>(
+        `SELECT COUNT(*) AS n FROM repertoire_lines WHERE "userId" = $1`,
+        [userId]
       );
-    }
-    const { rows } = await this.fastify.pg.query<LineRow>(
-      `INSERT INTO repertoire_lines ("userId", color, name, moves, plies)
-       VALUES ($1, $2, $3, $4, $5)
-       ON CONFLICT ("userId", color, moves) DO NOTHING
-       RETURNING ${LINE_COLUMNS}`,
-      [userId, input.color, input.name.trim(), moves.join(" "), moves.length]
-    );
-    if (!rows[0]) throw lineExists();
-    return toLine(rows[0]);
+      if (Number(count[0]!.n) >= MAX_LINES_PER_USER) {
+        throw new AppError(
+          `A repertoire can hold up to ${MAX_LINES_PER_USER} lines`,
+          "REPERTOIRE_FULL",
+          409
+        );
+      }
+      const { rows } = await tx.query<LineRow>(
+        `INSERT INTO repertoire_lines ("userId", color, name, moves, plies)
+         VALUES ($1, $2, $3, $4, $5)
+         ON CONFLICT ("userId", color, moves) DO NOTHING
+         RETURNING ${LINE_COLUMNS}`,
+        [userId, input.color, input.name.trim(), moves.join(" "), moves.length]
+      );
+      if (!rows[0]) throw lineExists();
+      return toLine(rows[0]);
+    });
   }
 
   async update(

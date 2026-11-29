@@ -5,7 +5,8 @@ import { MAX_START_MOVES } from "../game/studyState.js";
 
 const roomParams = z.object({ id: z.coerce.number().int().positive().max(2_147_483_647) });
 const memberParams = roomParams.extend({ userId: z.coerce.number().int().positive().max(2_147_483_647) });
-const name = z.string().trim().min(1).max(80);
+// No NUL: Postgres can't store one in text, and would answer with an error
+const name = z.string().trim().min(1).max(80).regex(/^[^\u0000]*$/);
 
 const createRoomSchema = z
   .object({

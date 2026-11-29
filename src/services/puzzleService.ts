@@ -45,6 +45,21 @@ export interface ThemeCount {
  * opens at about their level (expected score ~0.57) and climbs from there.
  */
 const RATED_START_BELOW = 50;
+/**
+ * A rated page follows the client's cursor only up to this far above the
+ * user's puzzle rating; past it the page is placed by the rating again.
+ * Solving a puzzle far above one's rating gains almost a full K and failing
+ * it costs almost nothing, so the client can't be the one to choose how far.
+ */
+const RATED_CURSOR_ABOVE = 200;
+/**
+ * Only a puzzle the rated feed gave to the user changes their rating. The
+ * puzzles given lately are kept per user in Redis: enough for the pages a
+ * client holds, long enough for a tab left open.
+ */
+const SERVED_KEPT = 100;
+const SERVED_SECONDS = 7 * 24 * 60 * 60;
+const servedKey = (userId: number) => `puzzles:served:${userId}`;
 const THEMES_CACHE_KEY = "puzzles:theme-counts";
 
 /**
@@ -126,23 +141,74 @@ export class PuzzleService {
    * also skips puzzles already attempted (a repeat couldn't be rated). Rated
    * mode's first page starts near the user's puzzle rating; when nothing is
    * left from there up, it falls back to the easiest remaining puzzles. Later
-   * pages follow the cursor either way, so paging stays gap-free.
+   * pages follow the cursor, so paging stays gap-free, unless a rated cursor
+   * is too far above the rating (RATED_CURSOR_ABOVE): that page starts near
+   * the rating again, without the puzzles the client was given lately.
    * Returns limit + 1 rows at most (the extra one means there's a next page).
    */
   async findPage(q: PuzzleQuery): Promise<PuzzleRow[]> {
-    if (q.mode === "rated" && !q.cursor) {
-      const { rows } = await this.fastify.pg.query<{ puzzleRating: number }>(
-        `SELECT "puzzleRating" FROM users WHERE id = $1`,
-        [q.userId]
-      );
-      const start = { rating: (rows[0]?.puzzleRating ?? 1500) - RATED_START_BELOW, id: "" };
-      const near = await this.query({ ...q, cursor: start });
-      if (near.length > 0) return near;
+    if (q.mode !== "rated") return this.query(q);
+
+    const { rows: users } = await this.fastify.pg.query<{ puzzleRating: number }>(
+      `SELECT "puzzleRating" FROM users WHERE id = $1`,
+      [q.userId]
+    );
+    const rating = users[0]?.puzzleRating ?? 1500;
+    let rows: PuzzleRow[];
+    if (q.cursor && q.cursor.rating <= rating + RATED_CURSOR_ABOVE) {
+      rows = await this.query(q);
+    } else {
+      const given = q.cursor ? await this.servedIds(q.userId) : [];
+      rows = await this.query({ ...q, cursor: { rating: rating - RATED_START_BELOW, id: "" } }, given);
+      if (rows.length === 0) rows = await this.query({ ...q, cursor: undefined }, given);
     }
-    return this.query(q);
+    await this.noteServed(q.userId, rows.slice(0, q.limit));
+    return rows;
   }
 
-  private async query(q: PuzzleQuery): Promise<PuzzleRow[]> {
+  private servedIds(userId: number): Promise<string[]> {
+    return this.fastify.redis.zRange(servedKey(userId), 0, -1).catch((err) => {
+      this.fastify.log.warn({ err }, "Failed to read served puzzles");
+      return [];
+    });
+  }
+
+  /**
+   * A rated page that couldn't be noted isn't served: its puzzles would be
+   * unrated when solved, and that attempt would keep them unrated for good.
+   * The client asks again.
+   */
+  private async noteServed(userId: number, puzzles: PuzzleRow[]): Promise<void> {
+    if (puzzles.length === 0) return;
+    const key = servedKey(userId);
+    const now = Date.now();
+    try {
+      await this.fastify.redis
+        .multi()
+        .zAdd(key, puzzles.map((p) => ({ score: now, value: p.id })))
+        .zRemRangeByRank(key, 0, -(SERVED_KEPT + 1))
+        .expire(key, SERVED_SECONDS)
+        .exec();
+    } catch (err) {
+      this.fastify.log.warn({ err }, "Failed to note served puzzles");
+      throw new AppError("Puzzles are unavailable for a moment. Try again shortly.", "SERVICE_UNAVAILABLE", 503);
+    }
+  }
+
+  /**
+   * Whether the rated feed gave this puzzle to the user. If Redis can't
+   * say, yes: a real solve isn't left unrated because Redis was down.
+   */
+  private async wasServed(userId: number, puzzleId: string): Promise<boolean> {
+    try {
+      return (await this.fastify.redis.zScore(servedKey(userId), puzzleId)) !== null;
+    } catch (err) {
+      this.fastify.log.warn({ err }, "Failed to read served puzzles");
+      return true;
+    }
+  }
+
+  private async query(q: PuzzleQuery, except: string[] = []): Promise<PuzzleRow[]> {
     const values: unknown[] = [q.userId];
     const where: string[] = [
       `NOT EXISTS (SELECT 1 FROM solved_puzzles s WHERE s."userId" = $1 AND s."puzzleId" = p.id)`,
@@ -161,6 +227,10 @@ export class PuzzleService {
       values.push(q.theme);
       // @> so the GIN index on themes can be used
       where.push(`p.themes @> ARRAY[$${values.length}::text]`);
+    }
+    if (except.length > 0) {
+      values.push(except);
+      where.push(`p.id <> ALL($${values.length}::text[])`);
     }
     values.push(q.limit + 1);
     const { rows } = await this.fastify.pg.query<PuzzleRow>(
@@ -237,6 +307,9 @@ export class PuzzleService {
    * Records an attempt. The user's first attempt at a puzzle is rated: Elo
    * against the puzzle rating, stored in puzzle_attempts. Later attempts are
    * unrated. A successful attempt (rated or not) also marks the puzzle solved.
+   * A first attempt at a puzzle the rated feed didn't give the user is stored
+   * too, with no rating change: its solution is out now, so it can't be rated
+   * later either.
    *
    * The user row is locked for the whole transaction, so concurrent attempts
    * by the same user run one after another and each sees the rating the
@@ -244,6 +317,7 @@ export class PuzzleService {
    * submit unrated instead of counting twice.
    */
   private async attempt(userId: number, puzzleId: string, success: boolean): Promise<AttemptResult> {
+    const served = await this.wasServed(userId, puzzleId);
     const result = await this.fastify.pg.transact(async (tx) => {
       const { rows: puzzles } = await tx.query<{ rating: number }>(
         `SELECT rating FROM puzzles WHERE id = $1`,
@@ -272,19 +346,16 @@ export class PuzzleService {
         );
       }
 
-      const { newRating, ratingChange } = calculatePuzzleRating(
-        user.puzzleRating,
-        puzzle.rating,
-        success,
-        user.puzzleAttempts
-      );
+      const { newRating, ratingChange } = served
+        ? calculatePuzzleRating(user.puzzleRating, puzzle.rating, success, user.puzzleAttempts)
+        : { newRating: user.puzzleRating, ratingChange: 0 };
       const inserted = await tx.query(
         `INSERT INTO puzzle_attempts ("userId", "puzzleId", success, "ratingBefore", "ratingChange")
          VALUES ($1, $2, $3, $4, $5)
          ON CONFLICT ("userId", "puzzleId") DO NOTHING`,
         [userId, puzzleId, success, user.puzzleRating, ratingChange]
       );
-      if (inserted.rowCount === 0) {
+      if (inserted.rowCount === 0 || !served) {
         return {
           rated: false,
           puzzleRating: user.puzzleRating,

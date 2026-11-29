@@ -116,7 +116,10 @@ export const notificationClientMessageSchema = z.discriminatedUnion("type", [
 ]);
 export type NotificationClientMessage = z.infer<typeof notificationClientMessageSchema>;
 
-const nodeId = z.string().min(1).max(12);
+// "root" or "n" and a base-36 number (addChild in src/game/studyState.ts);
+// anything else (a NUL above all, which Postgres refuses in a parameter) is
+// no node's id
+const nodeId = z.string().regex(/^[a-z0-9]{1,12}$/);
 const boardSquare = z.string().regex(/^[a-h][1-8]$/);
 
 /** Messages a study room socket accepts (see src/game/studyState.ts). */

@@ -211,6 +211,8 @@ const takebackNotAllowed = () =>
   new AppError("There is no move of yours to take back yet", "TAKEBACK_NOT_ALLOWED", 409);
 const drawDeclined = () =>
   new AppError("Your draw offer was declined; you can offer again after your next move", "DRAW_DECLINED", 409);
+const drawTooEarly = () =>
+  new AppError("A draw can be agreed once both players have moved", "DRAW_TOO_EARLY", 409);
 
 /**
  * All live-game rules. The server owns the position, the clock and the
@@ -228,7 +230,7 @@ export class LiveGameService {
     private fastify: FastifyInstance,
     private hub: RealtimeHub
   ) {
-    this.rematches = new RematchService(hub, (gameId, fn) => this.run(gameId, fn));
+    this.rematches = new RematchService(hub, (gameId, fn) => this.run(gameId, fn), fastify.log);
     this.deadlines = new DeadlineTimers((gameId) => this.resolveDeadline(gameId), fastify.log);
   }
 
@@ -544,26 +546,40 @@ export class LiveGameService {
    * sweep (src/jobs.ts). Never throws.
    */
   async noteAbsentPlayers(): Promise<void> {
-    const missing: { gameId: number; userId: number; time: number }[] = [];
+    const notHere: { gameId: number; userId: number; time: number }[] = [];
     for (const [gameId, handles] of this.playerSockets) {
       // Every socket here names the game's other player: one check per player missing
       const others = new Map([...handles].map((handle) => [handle.opponentId, handle.time]));
       for (const [userId, time] of others) {
-        try {
-          if (!(await this.isAtBoard(gameId, userId))) missing.push({ gameId, userId, time });
-        } catch (err) {
-          this.fastify.log.error({ err, gameId }, "Failed to check for an absent player");
-        }
+        if (!this.hasSocketHere(gameId, userId)) notHere.push({ gameId, userId, time });
       }
     }
+    if (notHere.length === 0) return;
+    // All at once: the reads go to Redis together, not one round trip each
+    const atBoard = await Promise.all(
+      notHere.map(({ gameId, userId }) =>
+        this.isAtBoard(gameId, userId).catch((err) => {
+          this.fastify.log.error({ err, gameId }, "Failed to check for an absent player");
+          return true;
+        })
+      )
+    );
+    const missing = notHere.filter((_, i) => !atBoard[i]);
     if (missing.length === 0) return;
     try {
       const started = new Set(
         await gameRepository.findClockRunningIds(this.fastify.pg, [...new Set(missing.map((m) => m.gameId))])
       );
-      for (const { gameId, userId, time } of missing) {
-        if (started.has(gameId)) await this.noteGone(gameId, userId, time);
-      }
+      // One player per game at most (the other's socket is here), so none of these touch the same keys
+      await Promise.all(
+        missing
+          .filter(({ gameId }) => started.has(gameId))
+          .map(({ gameId, userId, time }) =>
+            this.noteGone(gameId, userId, time).catch((err) =>
+              this.fastify.log.error({ err, gameId }, "Failed to note an absent player")
+            )
+          )
+      );
     } catch (err) {
       this.fastify.log.error({ err }, "Failed to note absent players");
     }
@@ -630,6 +646,10 @@ export class LiveGameService {
     // Resumed in a transaction of its own, so the restarted waits are in
     // place (run awaits them) before the claim is looked at
     if (found.pausedAt && !this.shuttingDown) await this.run(gameId, async () => {});
+    // What a refused claim found out about the opponent's mark. Written once
+    // the game's lock is released: only the reads the decision needs wait
+    // on Redis with the row locked
+    const marks: (() => Promise<unknown>)[] = [];
     try {
       await this.run(gameId, async (tx, game, fx) => {
         if (game.status !== "in_progress") throw gameOver();
@@ -651,11 +671,11 @@ export class LiveGameService {
         // A socket on this server counts whether or not Redis knows of it
         if (this.hasSocketHere(gameId, opponentId) || here.includes(opponentId)) {
           // A mark on a player who is here was never taken back: now it is, for everyone
-          if (mark !== null) await this.playerCameBack(gameId, opponentId);
+          if (mark !== null) marks.push(() => this.playerCameBack(gameId, opponentId));
           throw opponentConnected();
         }
         if (mark === null) {
-          await this.noteGone(gameId, opponentId, game.time);
+          marks.push(() => this.noteGone(gameId, opponentId, game.time));
           throw claimTooEarly();
         }
         const goneAt = Number(mark);
@@ -663,7 +683,7 @@ export class LiveGameService {
         const opponentMovedSince =
           activeColor(game.numMoves) === color && clockOf(game).lastMoveAt > goneAt;
         if (opponentMovedSince) {
-          await this.playerCameBack(gameId, opponentId);
+          marks.push(() => this.playerCameBack(gameId, opponentId));
           throw opponentConnected();
         }
         if (!(now - goneAt >= claimAfterMs(game.time))) throw claimTooEarly();
@@ -671,6 +691,7 @@ export class LiveGameService {
         await this.end(tx, game, { result: winFor(color), reason: "abandonment" }, clock, fx);
       });
     } catch (error) {
+      for (const write of marks) await write();
       if (error instanceof AppError && error.code === "OPPONENT_CONNECTED") {
         // The claimer's screen is behind (a message lost): correct it, with
         // the current number so it isn't taken for an old change
@@ -1188,6 +1209,13 @@ export class LiveGameService {
         await this.endAtDeadline(tx, game, now, fx);
         return;
       }
+      // Before both players have moved there is no game to give up yet:
+      // resigning one aborts it. Not a tournament or series game, which
+      // counts there from the start (see end)
+      if (!bothPlayersMoved(game) && game.tournamentId === null && game.seriesId === null) {
+        await this.end(tx, game, { result: "aborted", reason: "aborted" }, null, fx);
+        return;
+      }
       const winner = color === "white" ? "black" : "white";
       const clock = remainingAt(clockOf(game), now);
       await this.end(tx, game, { result: winFor(winner), reason: "resignation" }, clock, fx);
@@ -1221,6 +1249,7 @@ export class LiveGameService {
         await this.endAtDeadline(tx, game, now, fx);
         return;
       }
+      if (!bothPlayersMoved(game)) throw drawTooEarly();
 
       // Both players offering means both agree
       if (game.drawOfferedBy === opponentId) {
@@ -1252,6 +1281,7 @@ export class LiveGameService {
       }
 
       if (accepted) {
+        if (!bothPlayersMoved(game)) throw drawTooEarly();
         const clock = remainingAt(clockOf(game), now);
         await this.end(tx, game, { result: "draw", reason: "draw_agreement" }, clock, fx);
       } else {

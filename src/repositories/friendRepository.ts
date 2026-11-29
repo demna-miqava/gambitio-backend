@@ -1,6 +1,6 @@
 import type { FastifyInstance } from "fastify";
 import type { Queryable } from "../db.js";
-import { UserNotFoundError } from "../errors/FriendErrors.js";
+import { FriendshipExistsError, UserNotFoundError } from "../errors/FriendErrors.js";
 import { blocksBetween, notBlockedSql } from "./blockRepository.js";
 import type {
   Friend,
@@ -97,8 +97,8 @@ export class FriendRepository {
   /**
    * A few users to suggest, starting at a random point in the id range (so
    * different people see different suggestions) and wrapping around. Not
-   * the user, not deleted accounts, not existing friends, and nobody on
-   * either side of a block. Each half is a
+   * the user, not deleted accounts, not existing friends, nobody with a
+   * request waiting either way, and nobody on either side of a block. Each half is a
    * primary-key range scan that stops after `limit` rows.
    */
   async getFriendSuggestions(userId: number, limit: number): Promise<FriendSuggestion[]> {
@@ -106,6 +106,7 @@ export class FriendRepository {
         SELECT id, username, "avatarUrl" FROM users
         WHERE ${range} AND id <> $1 AND "clerkId" IS NOT NULL -- deleted accounts
           AND id NOT IN (SELECT friend_id FROM user_friends)
+          AND ${NO_REQUEST_BETWEEN}
           AND ${notBlockedSql("$1", "users.id")}
         ORDER BY id LIMIT $2)`;
     const { rows } = await this.fastify.pg.query<FriendSuggestion>(
@@ -210,8 +211,9 @@ export class FriendRepository {
 
   /**
    * Users whose name contains the query (starts with it, for queries under
-   * three characters), excluding the user, their friends and players they
-   * have blocked, A to Z. Both forms can use the trigram index on username
+   * three characters), excluding the user, their friends, players with a
+   * friend request waiting either way (adding them again would only be
+   * refused) and players they have blocked, A to Z. Both forms can use the trigram index on username
    * (migration 014).
    *
    * Someone who blocked the user still shows up: the user can find them on
@@ -233,6 +235,7 @@ export class FriendRepository {
         AND "clerkId" IS NOT NULL -- deleted accounts
         AND username ILIKE $2 ESCAPE '\\'
         AND id NOT IN (SELECT friend_id FROM user_friends)
+        AND ${NO_REQUEST_BETWEEN}
         AND NOT EXISTS (SELECT 1 FROM user_blocks ub WHERE ub."blockerId" = $1 AND ub."blockedId" = users.id)
       -- lower(username) is the unique index's order: for a common prefix
       -- Postgres walks it and stops after $3 matches, for a rare one it uses
@@ -294,7 +297,9 @@ export class FriendRepository {
    * (migration 014) settles two users requesting each other at once. Also
    * null if a block between them came in after the caller's checks (the
    * caller's "already exists" doesn't reveal it); throws UserNotFoundError
-   * if either account was deleted meanwhile (see lockPair).
+   * if either account was deleted meanwhile (see lockPair), and
+   * FriendshipExistsError if the two became friends after the caller's
+   * checks (a request the other way, sent and accepted meanwhile).
    */
   async createFriendRequest(
     senderId: number,
@@ -324,7 +329,17 @@ export class FriendRepository {
           receiverAvatarUrl,
         ]
       );
-      return rows[0] ?? null;
+      if (!rows[0]) return null;
+      // Its own statement, after the insert: an accept that was deleting
+      // the request the other way made the insert wait, and has committed
+      // the friendship by now, where this can see it
+      const { rowCount: friends } = await client.query(
+        `SELECT 1 FROM friends
+         WHERE ("userOneId" = $1 AND "userTwoId" = $2) OR ("userOneId" = $2 AND "userTwoId" = $1)`,
+        [senderId, receiverId]
+      );
+      if (friends) throw new FriendshipExistsError("Already friends with this user");
+      return rows[0];
     });
   }
 
@@ -441,29 +456,44 @@ export class FriendRepository {
    *
    * @param userId - ID of one user
    * @param friendId - ID of the other user
-   * @returns True if a friendship was deleted, false if no friendship existed
+   * @returns The pending challenges between them that went with it, or null
+   *   if no friendship existed
    */
-  async deleteFriendship(userId: number, friendId: number): Promise<boolean> {
+  async deleteFriendship(
+    userId: number,
+    friendId: number
+  ): Promise<{ challenges: { challengerId: number; challengedId: number }[] } | null> {
     const client = this.fastify.pg;
     // Pending challenges between them go too, but only with a friendship:
-    // two players who aren't friends keep theirs (strangers may challenge)
-    const { rows } = await client.query<{ n: number }>(
+    // two players who aren't friends keep theirs (strangers may challenge).
+    // Locked in id order first, as every path that deletes several
+    // challenges does (dropChallengesSql in gameService)
+    const { rows } = await client.query<{
+      n: number;
+      challenges: { challengerId: number; challengedId: number }[];
+    }>(
       `WITH unfriended AS (
          DELETE FROM friends
          WHERE ("userOneId" = $1 AND "userTwoId" = $2)
          OR ("userOneId" = $2 AND "userTwoId" = $1)
          RETURNING 1
-       ), dropped AS (
-         DELETE FROM challenges
+       ), open AS MATERIALIZED (
+         SELECT id FROM challenges
          WHERE (("challengerId" = $1 AND "challengedId" = $2)
              OR ("challengerId" = $2 AND "challengedId" = $1))
            AND EXISTS (SELECT 1 FROM unfriended)
+         ORDER BY id FOR UPDATE
+       ), dropped AS (
+         DELETE FROM challenges c USING open o WHERE c.id = o.id
+         RETURNING c."challengerId", c."challengedId"
        )
-       SELECT COUNT(*)::int AS n FROM unfriended`,
+       SELECT (SELECT COUNT(*) FROM unfriended)::int AS n,
+         COALESCE((SELECT json_agg(json_build_object(
+           'challengerId', "challengerId", 'challengedId', "challengedId")) FROM dropped), '[]'::json) AS challenges`,
       [userId, friendId]
     );
 
-    return rows[0]!.n > 0;
+    return rows[0]!.n > 0 ? { challenges: rows[0]!.challenges } : null;
   }
 
   /**
@@ -559,6 +589,11 @@ export class FriendRepository {
     };
   }
 }
+
+/** No friend request waiting between the user ($1) and the `users` row, either way (both sides use friend_requests_pair_key) */
+const NO_REQUEST_BETWEEN = `NOT EXISTS (
+  SELECT 1 FROM friend_requests fr
+  WHERE (fr."senderId" = $1 AND fr."receiverId" = users.id) OR (fr."senderId" = users.id AND fr."receiverId" = $1))`;
 
 /** How far back "played recently" looks: this many of the user's games with each colour */
 const RECENT_GAMES_PER_COLOR = 100;

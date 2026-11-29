@@ -5,6 +5,8 @@ import {
   AlreadyInGameError,
   announceGameStart,
   createGame,
+  dequeueSql,
+  dropChallengesSql,
   lockPlayers,
   matchCreatedMessages,
   matchFoundData,
@@ -18,7 +20,7 @@ import { gameFitsMatch } from "../game/timedMatch.js";
 import type { AllowedFrom } from "../models/Settings.js";
 import { withinLimit } from "../utils/rateLimit.js";
 import { clockLabel, timeControlLabel } from "./pushService.js";
-import { blocksBetween } from "../repositories/blockRepository.js";
+import { blocksBetween, notBlockedSql } from "../repositories/blockRepository.js";
 import { openingAllowsRating, openingSummary } from "../game/openings.js";
 
 export interface Challenge {
@@ -387,7 +389,10 @@ export class ChallengeService {
          "challengerAvatarUrl", "challengedAvatarUrl", time, increment, "challengerColor", "bestOf", "seriesId",
          "challengerTime", "challengedTime", rated, "openingId", "matchMinutes")
        SELECT $1, u.id, $2, u.username, $3, u."avatarUrl", $4, $5, $6, $8, $9, $10, $11, $12, $13, $14
-       FROM users u WHERE u.id = $7
+       FROM users u
+       -- Looked at again here: a block made since the check above (which a
+       -- few round trips separate from this) must not leave a challenge behind
+       WHERE u.id = $7 AND ${notBlockedSql("$1::int", "u.id")}
        ON CONFLICT ("challengerId", "challengedId") DO UPDATE SET
          version = CASE
            WHEN (challenges.time, challenges.increment, challenges."challengerColor", challenges."bestOf",
@@ -426,7 +431,12 @@ export class ChallengeService {
       ]
     );
     const challenge = rows[0];
-    if (!challenge) throw new AppError("Challenged user not found", "USER_NOT_FOUND", 404);
+    if (!challenge) {
+      const since = await blocksBetween(this.fastify.pg, challenger.id, data.challengedId);
+      if (since.byFirst) throw new AppError("You've blocked this player. Unblock them to play.", "BLOCKED_BY_YOU", 403);
+      if (since.bySecond) throw new AppError("This player isn't accepting challenges", "CHALLENGES_OFF", 403);
+      throw new AppError("Challenged user not found", "USER_NOT_FOUND", 404);
+    }
     // Keeps the challenge sweep running until this one can have expired
     this.fastify.jobs.noteChallenge();
     this.noteSent(challenger.id);
@@ -563,11 +573,24 @@ export class ChallengeService {
 
   /** Withdraws the challenges that would continue a series that just ended. */
   async withdrawForSeries(seriesId: number): Promise<void> {
-    const { rows } = await this.fastify.pg.query<{ challengerId: number; challengedId: number }>(
-      `DELETE FROM challenges WHERE "seriesId" = $1 RETURNING "challengerId", "challengedId"`,
-      [seriesId]
+    await this.notifyWithdrawn(await this.deleteWhere(`"seriesId" = $1`, [seriesId]), "expired");
+  }
+
+  /**
+   * Deletes the challenges matching `condition` (trusted SQL over the
+   * challenges table), locking them in id order first as every path that
+   * deletes several does (dropChallengesSql in gameService), and returns them.
+   */
+  private async deleteWhere(condition: string, values: unknown[]): Promise<DroppedChallenge[]> {
+    const { rows } = await this.fastify.pg.query<DroppedChallenge>(
+      `WITH open AS MATERIALIZED (
+         SELECT id FROM challenges WHERE ${condition} ORDER BY id FOR UPDATE
+       )
+       DELETE FROM challenges c USING open o WHERE c.id = o.id
+       RETURNING c."challengerId", c."challengedId"`,
+      values
     );
-    await this.notifyWithdrawn(rows, "expired");
+    return rows;
   }
 
   async decline(challengedId: number, challengerId: number): Promise<void> {
@@ -614,19 +637,12 @@ export class ChallengeService {
 
   /** Withdraws every challenge a user sent (they went offline). */
   async withdrawAllFrom(challengerId: number, reason: WithdrawReason): Promise<void> {
-    const { rows } = await this.fastify.pg.query<{ challengerId: number; challengedId: number }>(
-      `DELETE FROM challenges WHERE "challengerId" = $1 RETURNING "challengerId", "challengedId"`,
-      [challengerId]
-    );
-    await this.notifyWithdrawn(rows, reason);
+    await this.notifyWithdrawn(await this.deleteWhere(`"challengerId" = $1`, [challengerId]), reason);
   }
 
   /** Withdraws challenges nobody answered within CHALLENGE_TTL_MS. */
   async expireStale(now = new Date()): Promise<void> {
-    const { rows } = await this.fastify.pg.query<{ challengerId: number; challengedId: number }>(
-      `DELETE FROM challenges WHERE "createdAt" <= $1 RETURNING "challengerId", "challengedId"`,
-      [new Date(now.getTime() - CHALLENGE_TTL_MS)]
-    );
+    const rows = await this.deleteWhere(`"createdAt" <= $1`, [new Date(now.getTime() - CHALLENGE_TTL_MS)]);
     await this.notifyWithdrawn(rows, "expired");
   }
 
@@ -669,6 +685,23 @@ export class ChallengeService {
   }
 
   /**
+   * Takes back a challenge that was open although one of the two has blocked
+   * the other (it was sent as the block was made), telling both what a block
+   * tells them: it is gone, without a word about why. Never throws.
+   */
+  private async withdrawBlocked(challengerId: number, challengedId: number): Promise<void> {
+    try {
+      const { rowCount } = await this.fastify.pg.query(
+        `DELETE FROM challenges WHERE "challengerId" = $1 AND "challengedId" = $2`,
+        [challengerId, challengedId]
+      );
+      if (rowCount) await this.notifyWithdrawn([{ challengerId, challengedId }], "expired");
+    } catch (err) {
+      this.fastify.log.error({ err }, "Withdrawing a blocked challenge failed");
+    }
+  }
+
+  /**
    * Accepts a challenge and starts its game. `version` is the version of the
    * challenge the player saw (clients that predate versions leave it out):
    * if the challenger has changed the terms since, nothing starts, the
@@ -687,6 +720,10 @@ export class ChallengeService {
     let game: LiveGame;
     /** The two players' other open challenges, deleted with this one */
     let dropped: DroppedChallenge[] = [];
+    /** Set when the accept is refused for a block between the two (the challenge then goes) */
+    let blocked = false;
+    /** When the timed match this starts is over, if it starts one */
+    let matchEndsAt: Date | null = null;
     try {
       game = await this.fastify.pg.transact(async (tx) => {
         // Locks in the order matchmaking takes them (queue rows, then players
@@ -700,7 +737,7 @@ export class ChallengeService {
         // are taken, without a lock; the claim below checks the challenge
         // wasn't replaced meanwhile
         const { rows: pending } = await tx.query<{ seriesId: number | null }>(
-          `WITH dequeued AS (DELETE FROM matchmaking WHERE "userId" = ANY($3))
+          `WITH ${dequeueSql("$3")}
            SELECT "seriesId" FROM challenges WHERE "challengerId" = $1 AND "challengedId" = $2`,
           [challengerId, challengedId, pair]
         );
@@ -710,19 +747,20 @@ export class ChallengeService {
         // One statement, after the player locks: claims this challenge and
         // drops every other open challenge of the two (they are about to be
         // in a game; a refusal below rolls that back), and reads whether
-        // either player, or the series, has a game in progress
+        // either player, or the series, has a game in progress, and whether
+        // one has blocked the other. Blocking takes both players' rows
+        // before it deletes their challenges, so with them locked here a
+        // block is either seen by this statement or comes after the game
         const { rows } = await tx.query<
           Challenge & {
             challengerGameId: number | null;
             challengedGameId: number | null;
             seriesBusy: boolean;
+            blocked: boolean;
             others: DroppedChallenge[] | null;
           }
         >(
-          `WITH dropped AS (
-             DELETE FROM challenges WHERE "challengerId" = ANY($3) OR "challengedId" = ANY($3)
-             RETURNING *
-           )
+          `WITH ${dropChallengesSql("$3")}
            SELECT d.*,
              (SELECT id FROM games WHERE status = 'in_progress' AND ("whiteId" = $1 OR "blackId" = $1)
               LIMIT 1) AS "challengerGameId",
@@ -730,6 +768,7 @@ export class ChallengeService {
               LIMIT 1) AS "challengedGameId",
              EXISTS (SELECT 1 FROM games WHERE "seriesId" = d."seriesId" AND status = 'in_progress')
                AS "seriesBusy",
+             NOT ${notBlockedSql("$1::int", "$2::int")} AS blocked,
              (SELECT json_agg(json_build_object('challengerId', o."challengerId", 'challengedId', o."challengedId"))
               FROM dropped o WHERE o.id <> d.id) AS others
            FROM dropped d WHERE d."challengerId" = $1 AND d."challengedId" = $2`,
@@ -739,7 +778,12 @@ export class ChallengeService {
         if (!claimed || Date.now() - new Date(claimed.createdAt).getTime() > CHALLENGE_TTL_MS) {
           throw new AppError("Challenge not found", "CHALLENGE_NOT_FOUND", 404);
         }
-        const { challengerGameId, challengedGameId, seriesBusy, others, ...challenge } = claimed;
+        const { challengerGameId, challengedGameId, seriesBusy, blocked: hasBlock, others, ...challenge } = claimed;
+        // A block either way rules out the game, a series' next one included
+        if (hasBlock) {
+          blocked = true;
+          throw new AppError("Challenge not found", "CHALLENGE_NOT_FOUND", 404);
+        }
         dropped = others ?? [];
         if (challenge.seriesId !== seriesId || (version !== undefined && challenge.version !== version)) {
           throw changedError();
@@ -807,7 +851,7 @@ export class ChallengeService {
                 matchMinutes: challenge.matchMinutes,
               })
             : null;
-        if (series?.endsAt) this.fastify.series.noteTimedMatch(series.endsAt);
+        matchEndsAt = series?.endsAt ?? null;
         return createGame(
           tx,
           {
@@ -832,8 +876,11 @@ export class ChallengeService {
       if (error instanceof AppError && error.code === "CHALLENGE_CHANGED") {
         await this.resendCurrent(challengerId, challengedId);
       }
+      if (blocked) await this.withdrawBlocked(challengerId, challengedId);
       throw error;
     }
+    // Only now that the match exists: its sweep runs until it is over
+    if (matchEndsAt) this.fastify.series.noteTimedMatch(matchEndsAt);
 
     // Each player gets match_created before active_game (publish() delivers
     // in call order)

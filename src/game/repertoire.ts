@@ -204,10 +204,12 @@ export function checkGame(book: Book, gameSans: string[], color: PlayerColor): G
 
 /** Days until a line is due again after `streak` correct recalls in a row. */
 const INTERVAL_DAYS = [1, 3, 7, 14, 30, 60];
+/** The streak columns are smallint (migrations 017 and 037): it stops counting there */
+export const MAX_STREAK = 32_767;
 
 export function nextDue(now: Date, correct: boolean, streak: number): { streak: number; dueAt: Date } {
   if (!correct) return { streak: 0, dueAt: now };
-  const next = streak + 1;
+  const next = Math.min(streak + 1, MAX_STREAK);
   const days = INTERVAL_DAYS[Math.min(next, INTERVAL_DAYS.length) - 1]!;
   return { streak: next, dueAt: new Date(now.getTime() + days * 24 * 60 * 60_000) };
 }

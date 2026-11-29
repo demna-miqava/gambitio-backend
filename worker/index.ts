@@ -112,7 +112,8 @@ function hash(value: string): number {
  *
  * - A game's sockets (both players and every spectator) go to one instance,
  *   chosen by game id: moves are delivered without a Redis hop, and the
- *   game's parsed position stays cached there.
+ *   game's parsed position stays cached there. A tournament's lobby sockets
+ *   and a study room's sockets go by their id in the same way.
  * - Everything else goes by the caller's IP, so a player's requests keep
  *   hitting the same per-instance caches and rate limits.
  */
@@ -121,13 +122,16 @@ export function instanceFor(request: Request, instances: number, generation = 1)
   const { pathname } = new URL(request.url);
   const game = /^\/api\/ws\/game\/(\d+)/.exec(pathname);
   // A tournament's lobby sockets go to one instance too, so the standings
-  // reach them without a Redis hop
+  // reach them without a Redis hop; and a study room's, for its changes
   const tournament = game ? null : /^\/api\/ws\/tournament\/(\d+)/.exec(pathname);
+  const study = game || tournament ? null : /^\/api\/ws\/study\/(\d+)/.exec(pathname);
   const key = game
     ? `game:${game[1]}`
     : tournament
       ? `tournament:${tournament[1]}`
-      : `ip:${request.headers.get("cf-connecting-ip") ?? ""}`;
+      : study
+        ? `study:${study[1]}`
+        : `ip:${request.headers.get("cf-connecting-ip") ?? ""}`;
   return instanceName(hash(key) % instances, generation);
 }
 

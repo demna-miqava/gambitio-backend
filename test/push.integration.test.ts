@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import type { FastifyInstance } from "fastify";
 import { connect, createUser, integrationEnabled, resetDb, startTestApp, type TestSocket } from "./helpers.js";
 import https from "node:https";
+import { createECDH } from "node:crypto";
 import webpush from "web-push";
 import {
   isPushServiceEndpoint,
@@ -114,7 +115,7 @@ describe("push notifications", { skip: !integrationEnabled && "TEST_POSTGRES_URL
       headers: { authorization: `Bearer ${clerkId}` },
       ...(payload && { payload }),
     });
-  const keys = { p256dh: "B".repeat(87), auth: "a".repeat(22) };
+  const keys = { p256dh: createECDH("prime256v1").generateKeys("base64url"), auth: "a".repeat(22) };
   const endpointFor = (name: string) => `https://fcm.googleapis.com/fcm/send/${name}`;
   const subscribe = (clerkId: string, name: string) =>
     call("POST", "/api/push/subscriptions", clerkId, { endpoint: endpointFor(name), keys });
@@ -431,7 +432,7 @@ describe("push notifications", { skip: !integrationEnabled && "TEST_POSTGRES_URL
     await again("device-2");
     await again("device-12");
     const { rows: kept } = await app.pg.query<{ endpoint: string; failures: number }>(
-      `SELECT endpoint, failures FROM push_subscriptions ORDER BY id`
+      `SELECT endpoint, failures FROM push_subscriptions ORDER BY "createdAt", id`
     );
     assert.equal(kept.length, 10);
     assert.equal(kept[0]!.endpoint, endpointFor("device-4"));

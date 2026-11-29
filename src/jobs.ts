@@ -29,6 +29,14 @@ const CHAT_SWEEP_MS = 60 * 60_000;
  * the pass that expires their invites
  */
 const DUEL_SWEEP_MS = 10_000;
+/**
+ * How often the passes with a long period (series, chat) look whether they
+ * are due. The container sleeps after 15 minutes without a request
+ * (sleepAfter in worker/index.ts), so on a quiet day no process lives long
+ * enough for a timer of half an hour or an hour to fire: these run once
+ * soon after the start instead, and then whenever their period has passed.
+ */
+const DUE_CHECK_MS = 60_000;
 
 /**
  * Background timers. Each pass is idempotent and uses row locks, so running
@@ -104,6 +112,32 @@ export function createJobs(app: FastifyInstance) {
     );
   }
 
+  /**
+   * A pass with a long period: `fn` runs when `ms` have passed since it last
+   * did (or it hasn't yet in this process) and `when()` holds, looked at
+   * every DUE_CHECK_MS.
+   */
+  function whenDue(ms: number, name: string, when: () => boolean, fn: () => Promise<void>) {
+    let lastRun: number | null = null;
+    every(
+      DUE_CHECK_MS,
+      name,
+      () => (lastRun === null || Date.now() - lastRun >= ms) && when(),
+      () => {
+        lastRun = Date.now();
+        return fn();
+      }
+    );
+  }
+
+  /** Startup work, tracked like a pass: stop() waits for it too. */
+  function once(failure: string, fn: () => Promise<void>) {
+    const job = fn()
+      .catch((err) => app.log.error({ err }, failure))
+      .finally(() => inFlight.delete(job));
+    inFlight.add(job);
+  }
+
   return {
     runClockSweep,
     /** Called when a challenge is stored, so the challenge sweep runs until it can expire. */
@@ -114,13 +148,9 @@ export function createJobs(app: FastifyInstance) {
     start() {
       if (started) return;
       started = true;
-      app.liveGames
-        .startDeadlineTimers()
-        .catch((err) => app.log.error({ err }, "Arming game deadline timers failed"));
+      once("Arming game deadline timers failed", () => app.liveGames.startDeadlineTimers());
       // Queue entries an instance that crashed left behind
-      app.matchmaking
-        .removeLeftovers()
-        .catch((err) => app.log.error({ err }, "Removing leftover matchmaking entries failed"));
+      once("Removing leftover matchmaking entries failed", () => app.matchmaking.removeLeftovers());
       // Only while there are live games this instance knows of (a timer or
       // a player's socket here, or a failed startup read of them: see
       // LiveGameService.needsClockSweep), or another instance is running
@@ -145,7 +175,7 @@ export function createJobs(app: FastifyInstance) {
         () => Date.now() < challengesUntil && app.hub.attachedCount > 0,
         () => app.challenges.expireStale()
       );
-      every(
+      whenDue(
         SERIES_SWEEP_MS,
         "Series sweep",
         () => app.hub.attachedCount > 0,
@@ -153,9 +183,7 @@ export function createJobs(app: FastifyInstance) {
       );
       // Timed matches: only while this instance knows of one that is on
       // (SeriesService.needsTimedSweep)
-      app.series
-        .loadTimedMatches()
-        .catch((err) => app.log.error({ err }, "Reading the active timed matches failed"));
+      once("Reading the active timed matches failed", () => app.series.loadTimedMatches());
       every(
         TIMED_MATCH_SWEEP_MS,
         "Timed match sweep",
@@ -166,16 +194,14 @@ export function createJobs(app: FastifyInstance) {
       // of the running ones, close the ones whose time is up. Only while
       // this instance knows of one that is running or about to start
       // (TournamentService.needsTick), so an idle server asks nothing.
-      app.tournaments
-        .loadOpen()
-        .catch((err) => app.log.error({ err }, "Reading the open tournaments failed"));
+      once("Reading the open tournaments failed", () => app.tournaments.loadOpen());
       every(
         TOURNAMENT_TICK_MS,
         "Tournament tick",
         () => app.tournaments.needsTick,
         () => app.tournaments.tick()
       );
-      every(
+      whenDue(
         CHAT_SWEEP_MS,
         "Chat sweep",
         () => app.hub.attachedCount > 0,

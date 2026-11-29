@@ -179,6 +179,29 @@ export const tournamentRepository = {
     return rows;
   },
 
+  /** Whether the user has created a tournament that is still open (one each: tournaments_creator_open_idx). */
+  async hasOpenBy(db: Queryable, userId: number): Promise<boolean> {
+    const { rows } = await db.query(
+      `SELECT 1 FROM tournaments WHERE "createdBy" = $1 AND status IN ('scheduled', 'running') LIMIT 1`,
+      [userId]
+    );
+    return rows.length > 0;
+  },
+
+  /**
+   * The start, at `at`. The tournament keeps its length: one that started
+   * late (it waited for a second player, or nobody was connected when its
+   * time came) ends that much later, instead of being cut short by the wait.
+   */
+  async start(tx: Queryable, id: number, at: Date): Promise<void> {
+    await tx.query(
+      `UPDATE tournaments SET status = 'running', "startedAt" = $2::timestamptz,
+         "endsAt" = $2::timestamptz + ("endsAt" - "startsAt"), "startsAt" = $2::timestamptz
+       WHERE id = $1`,
+      [id, at]
+    );
+  },
+
   async setStatus(
     tx: Queryable,
     id: number,

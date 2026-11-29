@@ -16,6 +16,7 @@ import {
 import { withinLimit } from "../utils/rateLimit.js";
 import { loadGame } from "../game/engine.js";
 import { CHAT_MAX_LENGTH, CHAT_OPEN_AFTER_END_MS, cleanChatText } from "../game/chatText.js";
+import { notBlockedSql } from "../repositories/blockRepository.js";
 
 /** Rooms one player may own. */
 export const MAX_ROOMS_PER_OWNER = 30;
@@ -323,15 +324,25 @@ export class StudyService {
   /** Any member may invite one of their friends. */
   async invite(roomId: number, inviter: { id: number; username: string }, inviteeId: number): Promise<StudyMember[]> {
     const name = await this.fastify.pg.transact(async (tx) => {
+      // Before anything about the invitee: someone who isn't in the room
+      // learns nothing from the answer, not even whether that account exists
+      if (!(await this.isMember(tx, roomId, inviter.id))) throw roomNotFound();
       // Waits for an account deletion of the invitee (which locks their row
-      // first), so a deleted account isn't added back; same order it takes
+      // first), so a deleted account isn't added back; same order it takes.
+      // FOR SHARE, as for a friend request: a block involving the invitee
+      // (ModerationService.block locks both rows) waits for this or is seen
+      // by the check below, so they aren't added to the blocker's room after it
       const { rows: invitee } = await tx.query(
-        `SELECT 1 FROM users WHERE id = $1 AND "clerkId" IS NOT NULL FOR KEY SHARE`,
+        `SELECT 1 FROM users WHERE id = $1 AND "clerkId" IS NOT NULL FOR SHARE`,
         [inviteeId]
       );
       if (invitee.length === 0) throw new AppError("You can only invite friends", "NOT_FRIENDS", 403);
-      const { rows: room } = await tx.query<{ name: string; livePlayer: boolean }>(
-        `SELECT r.name, NOT ${notLivePlayer("r", "$2")} AS "livePlayer" FROM study_rooms r WHERE r.id = $1 FOR UPDATE`,
+      const { rows: room } = await tx.query<{ name: string; livePlayer: boolean; ownerBlock: boolean }>(
+        `SELECT r.name, NOT ${notLivePlayer("r", "$2")} AS "livePlayer",
+           EXISTS (SELECT 1 FROM user_blocks ob
+             WHERE (ob."blockerId" = r."ownerId" AND ob."blockedId" = $2::int)
+                OR (ob."blockerId" = $2::int AND ob."blockedId" = r."ownerId")) AS "ownerBlock"
+         FROM study_rooms r WHERE r.id = $1 FOR UPDATE`,
         [roomId, inviteeId]
       );
       if (!room[0] || !(await this.isMember(tx, roomId, inviter.id))) throw roomNotFound();
@@ -340,10 +351,17 @@ export class StudyService {
       if (room[0].livePlayer) {
         throw new AppError("Players of the game can join once it has ended", "GAME_IN_PROGRESS", 409);
       }
+      // A block between the invitee and the room's owner keeps them out,
+      // whoever invites. It isn't named: the inviter only hears it can't be done
+      if (room[0].ownerBlock) {
+        throw new AppError("This player can't be added to this room", "INVITE_NOT_ALLOWED", 403);
+      }
+      // A block between the two reads as not being friends (it ends the friendship too)
       const { rows: friendship } = await tx.query(
         `SELECT 1 FROM friends
          WHERE LEAST("userOneId", "userTwoId") = LEAST($1::int, $2::int)
-           AND GREATEST("userOneId", "userTwoId") = GREATEST($1::int, $2::int)`,
+           AND GREATEST("userOneId", "userTwoId") = GREATEST($1::int, $2::int)
+           AND ${notBlockedSql("$1::int", "$2::int")}`,
         [inviter.id, inviteeId]
       );
       if (friendship.length === 0) {
@@ -394,6 +412,15 @@ export class StudyService {
       [roomId, userId]
     );
     if (!rowCount) throw new AppError("Not in this room", "NOT_A_MEMBER", 404);
+    await this.announceRemoval(roomId, userId);
+  }
+
+  /**
+   * After someone's membership row is gone (removeMember, or a block by the
+   * room's owner: ModerationService.block): they are told, their sockets on
+   * the room are closed and the others get the new member list. Never throws.
+   */
+  async announceRemoval(roomId: number, userId: number): Promise<void> {
     await this.hub
       .publish(topics.studyUser(roomId, userId), { type: "removed" })
       .catch((err) => this.fastify.log.error({ err }, "Failed to publish study removal"));
@@ -401,7 +428,11 @@ export class StudyService {
     await this.hub
       .closeTopicSockets(topics.studyUser(roomId, userId))
       .catch((err) => this.fastify.log.error({ err }, "Failed to close removed member's sockets"));
-    await this.publish(roomId, { type: "members", members: await this.members(roomId) });
+    try {
+      await this.publish(roomId, { type: "members", members: await this.members(roomId) });
+    } catch (err) {
+      this.fastify.log.error({ err, roomId }, "Failed to publish the members after a removal");
+    }
   }
 
   /**
@@ -424,7 +455,10 @@ export class StudyService {
     } else if (op.type === "goto") {
       outcome = await this.gotoNode(roomId, userId, op.nodeId);
     } else {
-      outcome = op.type === "move" ? await this.replayMove(roomId, userId, op.nodeId, op.uci) : null;
+      const replayed = op.type === "move" ? await this.replayMove(roomId, userId, op.nodeId, op.uci) : null;
+      // The room is already looking at that move
+      if (replayed === "unchanged") return;
+      outcome = replayed;
       if (!outcome) {
         await this.limit(`study:writes:${roomId}:${userId}`, STUDY_WRITE_LIMIT);
         outcome = await this.rewrite(roomId, userId, op);
@@ -506,13 +540,16 @@ export class StudyService {
       await this.limit(`study:writes:${roomId}:${userId}`, STUDY_WRITE_LIMIT);
     }
 
+    // Set when the tree couldn't take the line; written to Redis once the
+    // transaction (and the room's row lock) is over
+    let refusal: { version: number; message: string } | null = null;
     const outcome = await this.fastify.pg.transact(async (tx) => {
       const { rows: locked } = await tx.query<{ state: StudyState; cursor: string; version: number }>(
         `SELECT state, cursor, version FROM study_rooms WHERE id = $1 FOR UPDATE`,
         [roomId]
       );
       const room = locked[0];
-      // Asked again under the lock, as rewrite does: they may have been removed since the read above
+      // Asked again under the lock: they may have been removed since the read above
       if (!room || !(await this.isMember(tx, roomId, userId))) throw roomNotFound();
       const { rows: games } = await tx.query<{ pgn: string | null; status: string }>(
         `SELECT pgn, status FROM games WHERE id = $1`,
@@ -531,11 +568,7 @@ export class StudyService {
         // The tree can't take the line as it stands (full): remembered with
         // the room's version, so the next sync_game doesn't replay it again
         if (error instanceof AppError && error.code === "INVALID_STUDY_ACTION") {
-          await this.fastify.redis
-            .set(gameSyncRefusedKey(roomId), JSON.stringify({ version: room.version, message: error.message }), {
-              expiration: { type: "EX", value: GAME_SYNC_REFUSED_TTL_SECONDS },
-            })
-            .catch((err) => this.fastify.log.warn({ err, roomId }, "Failed to remember a refused game sync"));
+          refusal = { version: room.version, message: error.message };
         }
         throw error;
       }
@@ -548,6 +581,15 @@ export class StudyService {
         [roomId, storedStudyDocument(state), state.cursor, nodeCount(state), version]
       );
       return { change, version };
+    }).catch(async (error: unknown) => {
+      if (refusal) {
+        await this.fastify.redis
+          .set(gameSyncRefusedKey(roomId), JSON.stringify(refusal), {
+            expiration: { type: "EX", value: GAME_SYNC_REFUSED_TTL_SECONDS },
+          })
+          .catch((err) => this.fastify.log.warn({ err, roomId }, "Failed to remember a refused game sync"));
+      }
+      throw error;
     });
     if (refused) {
       await this.fastify.redis
@@ -784,39 +826,47 @@ export class StudyService {
 
   /**
    * A move the tree already has from that node (replaying a line): the
-   * cursor goes to that child. Null when the tree doesn't have the move (or
+   * cursor goes to that child, or "unchanged" if it is there already
+   * (nothing is written). Null when the tree doesn't have the move (or
    * the node, or the room); the caller then applies the op in full, which
    * adds the move or says what is wrong. The child is looked up in the
    * locked row, so a change committed meanwhile is taken into account.
    */
   private async replayMove(roomId: number, userId: number, parentId: string, uci: string) {
-    const { rows } = await this.fastify.pg.query<{ version: number; cursor: string }>(
+    const { rows } = await this.fastify.pg.query<{ child: string | null; version: number | null }>(
       `WITH target AS (
-         SELECT r.id, jsonb_path_query_first(r.state, '$.nodes.* ? (@.parentId == $p && @.uci == $u).id',
+         SELECT r.id, r.cursor AS was,
+                jsonb_path_query_first(r.state, '$.nodes.* ? (@.parentId == $p && @.uci == $u).id',
                   jsonb_build_object('p', $2::text, 'u', $3::text)) #>> '{}' AS child
          FROM study_rooms r
          WHERE r.id = $1
            AND ${memberSql("r", "$4")}
          FOR UPDATE OF r
+       ), moved AS (
+         UPDATE study_rooms r SET cursor = target.child, version = r.version + 1, "updatedAt" = now()
+         FROM target WHERE r.id = target.id AND target.child IS NOT NULL AND target.child <> target.was
+         RETURNING r.version
        )
-       UPDATE study_rooms r SET cursor = target.child, version = r.version + 1, "updatedAt" = now()
-       FROM target WHERE r.id = target.id AND target.child IS NOT NULL
-       RETURNING r.version, r.cursor`,
+       SELECT target.child, (SELECT version FROM moved) AS version FROM target`,
       [roomId, parentId, uci, userId]
     );
     const row = rows[0];
-    return row ? { change: { kind: "cursor", cursor: row.cursor } as const, version: row.version } : null;
+    if (!row || row.child === null) return null;
+    if (row.version === null) return "unchanged" as const;
+    return { change: { kind: "cursor", cursor: row.child } as const, version: row.version };
   }
 
   /** Any other op: the document is loaded under the row lock, changed and written back. */
   private async rewrite(roomId: number, userId: number, op: StudyOp) {
     return this.fastify.pg.transact(async (tx) => {
+      // Only a member's request reads the document or takes the row's lock
       const { rows } = await tx.query<{ state: StudyState; cursor: string; version: number }>(
-        `SELECT state, cursor, version FROM study_rooms WHERE id = $1 FOR UPDATE`,
-        [roomId]
+        `SELECT r.state, r.cursor, r.version FROM study_rooms r
+         WHERE r.id = $1 AND ${memberSql("r", "$2")} FOR UPDATE OF r`,
+        [roomId, userId]
       );
       const room = rows[0];
-      if (!room || !(await this.isMember(tx, roomId, userId))) throw roomNotFound();
+      if (!room) throw roomNotFound();
       const { state, change } = applyStudyOp({ ...room.state, cursor: cursorIn(room.state, room.cursor) }, op);
       if (change.kind === "none") return null;
       const version = room.version + 1;

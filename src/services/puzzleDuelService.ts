@@ -120,6 +120,14 @@ export interface DuelState {
   finishedPuzzles: FinishedPuzzle[];
 }
 
+/** A duel that was just marked finished: what its players are told */
+interface EndedDuel {
+  duel: DuelRow;
+  winnerId: number | null;
+  endReason: "time" | "both_out";
+  players: PlayerRow[];
+}
+
 const notFound = () => new AppError("Duel not found", "DUEL_NOT_FOUND", 404);
 const inviteNotFound = () => new AppError("That invite is no longer open", "INVITE_NOT_FOUND", 404);
 
@@ -220,10 +228,17 @@ export class PuzzleDuelService {
    * has run out doesn't: its timer (on the instance that started it) or the
    * sweep may not have ended it yet, so it is ended here, and the players
    * get their result, instead of the next invite being refused until then.
-   * `db`: the caller's transaction, to read what it has locked against;
-   * ending the duel is its own transaction (it takes the duel's row only).
+   * `db`: the caller's transaction, to read what it has locked against.
+   * `finish` ends a late duel: its own transaction by default; a caller in
+   * a transaction ends it there (finishInTx) and announces it once that has
+   * committed, so it neither takes a second connection nor publishes while
+   * it holds row locks.
    */
-  private async duelInProgress(userId: number, db: Queryable = this.fastify.pg): Promise<number | null> {
+  private async duelInProgress(
+    userId: number,
+    db: Queryable = this.fastify.pg,
+    finish: (duelId: number) => Promise<void> = (duelId) => this.finishIfOver(duelId)
+  ): Promise<number | null> {
     // Twice at most: a player has one active duel, so the second read is
     // normally empty
     for (let attempt = 0; ; attempt++) {
@@ -236,7 +251,7 @@ export class PuzzleDuelService {
       const duel = rows[0];
       if (!duel) return null;
       if (!duel.late || attempt >= 2) return duel.id;
-      await this.finishIfOver(duel.id);
+      await finish(duel.id);
     }
   }
 
@@ -277,6 +292,9 @@ export class PuzzleDuelService {
       // The sender's row: two invites of theirs at once take turns, so the
       // pending limit holds
       await tx.query(`SELECT 1 FROM users WHERE id = $1 FOR NO KEY UPDATE`, [senderId]);
+      // Again, now that a block between the two (which locks this row as
+      // well) has either committed or will find and close this invite
+      await this.assertMayDuel(tx, senderId, recipientId);
       // Lapsed invites stop counting (and free the pair for a new one)
       await tx.query(
         `UPDATE puzzle_duel_invites SET status = 'expired'
@@ -340,6 +358,9 @@ export class PuzzleDuelService {
    * no block, neither in a duel or a live game.
    */
   async accept(recipientId: number, inviteId: number): Promise<{ duelId: number }> {
+    // Duels whose clock had run out, ended in the transaction below; the
+    // players are told once it has committed
+    const ended: EndedDuel[] = [];
     const outcome = await this.fastify.pg.transact(async (tx) => {
       // Who sent it, read without a lock: the players' rows are locked
       // before any invite row, here as everywhere (players, then what is
@@ -380,8 +401,12 @@ export class PuzzleDuelService {
         throw inviteNotFound();
       }
       await this.assertMayDuel(tx, recipientId, senderId);
+      const finishHere = async (duelId: number) => {
+        const over = await this.finishInTx(tx, duelId);
+        if (over) ended.push(over);
+      };
       for (const id of [senderId, recipientId]) {
-        if ((await this.duelInProgress(id, tx)) !== null) {
+        if ((await this.duelInProgress(id, tx, finishHere)) !== null) {
           throw new AppError(
             id === recipientId ? "Finish your duel first" : "They're in another duel",
             "IN_DUEL",
@@ -423,6 +448,7 @@ export class PuzzleDuelService {
       );
       return { row };
     });
+    for (const over of ended) await this.announceEnded(over);
     // Started a moment ago by the other accept, which has told both players
     if ("existingDuelId" in outcome) return { duelId: outcome.existingDuelId };
     const duel = outcome.row;
@@ -700,30 +726,42 @@ export class PuzzleDuelService {
    * the sweep and a late state read may all call it.
    */
   async finishIfOver(duelId: number): Promise<void> {
-    const ended = await this.fastify.pg.transact(async (tx) => {
-      const { rows } = await tx.query<DuelRow & { late: boolean }>(
-        `SELECT ${DUEL_COLUMNS}, now() >= d."endsAt" AS late FROM puzzle_duels d WHERE d.id = $1 FOR UPDATE`,
-        [duelId]
-      );
-      const duel = rows[0];
-      if (!duel || duel.status !== "active") return null;
-      const players = await this.loadPlayers(tx, duelId);
-      const bothOut = allOut(players, duel.puzzleIds.length);
-      if (!duel.late && !bothOut) {
-        // Not over yet (a timer that fired early, a sweep): wait for the end
-        this.timers.watch(duelId, duel.endsAt);
-        return null;
-      }
-      const winnerId = duelWinner(players);
-      const endReason = duel.late ? "time" : "both_out";
-      await tx.query(
-        `UPDATE puzzle_duels SET status = 'finished', "endedAt" = now(), "endReason" = $2, "winnerId" = $3
-         WHERE id = $1`,
-        [duelId, endReason, winnerId]
-      );
-      return { duel, winnerId, endReason, players };
-    });
-    if (!ended) return;
+    const ended = await this.fastify.pg.transact((tx) => this.finishInTx(tx, duelId));
+    if (ended) await this.announceEnded(ended);
+  }
+
+  /**
+   * finishIfOver's part inside a transaction: the duel's row is locked and,
+   * if it is over, marked finished. Returns what to announce (announceEnded)
+   * once the transaction has committed, or null if nothing ended.
+   */
+  private async finishInTx(tx: TxClient, duelId: number): Promise<EndedDuel | null> {
+    const { rows } = await tx.query<DuelRow & { late: boolean }>(
+      `SELECT ${DUEL_COLUMNS}, now() >= d."endsAt" AS late FROM puzzle_duels d WHERE d.id = $1 FOR UPDATE`,
+      [duelId]
+    );
+    const duel = rows[0];
+    if (!duel || duel.status !== "active") return null;
+    const players = await this.loadPlayers(tx, duelId);
+    const bothOut = allOut(players, duel.puzzleIds.length);
+    if (!duel.late && !bothOut) {
+      // Not over yet (a timer that fired early, a sweep): wait for the end
+      this.timers.watch(duelId, duel.endsAt);
+      return null;
+    }
+    const winnerId = duelWinner(players);
+    const endReason = duel.late ? "time" : "both_out";
+    await tx.query(
+      `UPDATE puzzle_duels SET status = 'finished', "endedAt" = now(), "endReason" = $2, "winnerId" = $3
+       WHERE id = $1`,
+      [duelId, endReason, winnerId]
+    );
+    return { duel, winnerId, endReason, players };
+  }
+
+  /** Tells both players their duel is over. After the transaction that ended it. */
+  private async announceEnded(ended: EndedDuel): Promise<void> {
+    const duelId = ended.duel.id;
     this.timers.clear(duelId);
     const message = {
       type: "duel_ended",

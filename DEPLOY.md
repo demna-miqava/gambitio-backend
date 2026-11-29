@@ -89,16 +89,18 @@ POSTGRES_CONNECTION_STRING='postgres://...neon...' npx tsx scripts/migrate.ts
 ```
 
 It only applies files not yet recorded in `schema_migrations`, so re-running
-is safe. Run it from one place at a time.
+is safe. Each file is applied under a database lock: a second run started
+meanwhile waits for it and then skips what the first one applied.
 
 Migration 014 needs the `pg_trgm` extension (available on Neon) and builds
 indexes on `users`, `games` and `friend_requests`. Each migration runs in one
 transaction, so the indexes are built without `CONCURRENTLY`: writes to those
 tables wait until it finishes. On a small database that's a moment; on a
 large one, run it when nobody is playing. The same goes for migration 048
-(an index on `solved_puzzles`) and 050 (one on `users`). Migrations 048 to
-050 give up after waiting three seconds for a lock rather than hold up
-writes behind them: if one fails that way, run the command again.
+(an index on `solved_puzzles`), 050 (one on `users`) and 051 (one on
+`game_chat_messages`, a small table). Migrations 048 to 051 give up after
+waiting three seconds for a lock rather than hold up writes behind them: if
+one fails that way, run the command again.
 
 Optional, the full puzzle set (see README):
 
@@ -135,8 +137,9 @@ builds the container image and deploys the Worker.
   list` gives the id).
 - `vars.BACKEND_INSTANCES` (default `"1"`, at most `max_instances`) sets how
   many containers share the load. With more than one, `worker/index.ts`
-  sends all of a game's sockets to the same instance (by game id) and other
-  requests by client IP; the instances coordinate through Postgres and Redis.
+  sends all of a game's sockets to the same instance (by game id; a
+  tournament lobby's and a study room's likewise) and other requests by
+  client IP; the instances coordinate through Postgres and Redis.
   Each one is billed separately. Rate limits and small caches are kept per
   instance. Instances tell each other they're alive on the Redis channel
   every 25 seconds; one that hears nobody else stops sending socket

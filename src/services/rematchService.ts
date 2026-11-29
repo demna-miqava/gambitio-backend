@@ -1,3 +1,4 @@
+import type { FastifyBaseLogger } from "fastify";
 import type { TxClient } from "../db.js";
 import type { LiveGame } from "../models/Game.js";
 import { gameRepository } from "../repositories/gameRepository.js";
@@ -31,11 +32,12 @@ const rematchAlreadyRequested = () =>
 export class RematchService {
   constructor(
     private hub: RealtimeHub,
-    private run: GameTransaction
+    private run: GameTransaction,
+    private log: FastifyBaseLogger
   ) {}
 
   async requestRematch(gameId: number, userId: number): Promise<void> {
-    await this.run(gameId, async (tx, game, fx) => {
+    await this.withOfferCheck(gameId, async (tx, game, fx, offerStands) => {
       if (game.status !== "finished") throw new AppError("The game is still in progress", "GAME_IN_PROGRESS", 409);
       const color = colorOf(game, userId);
       if (!color) throw notAPlayer();
@@ -47,7 +49,9 @@ export class RematchService {
       await assertLatestInSeries(tx, game);
 
       if (game.rematchRequestedBy === opponentId) {
-        if (await this.rematchOfferStands(game, opponentId)) {
+        const stands = offerStands(game, opponentId);
+        if (stands === null) return;
+        if (stands) {
           await this.startRematch(tx, game, fx);
           return;
         }
@@ -66,7 +70,7 @@ export class RematchService {
   }
 
   async respondToRematch(gameId: number, userId: number, accepted: boolean): Promise<void> {
-    await this.run(gameId, async (tx, game, fx) => {
+    await this.withOfferCheck(gameId, async (tx, game, fx, offerStands) => {
       if (!colorOf(game, userId)) throw notAPlayer();
       const requesterId = opponentOf(game, userId);
       if (game.rematchRequestedBy !== requesterId || game.rematchGameId) {
@@ -76,7 +80,9 @@ export class RematchService {
       if (accepted) {
         await assertNoBlock(tx, userId, requesterId);
         await assertLatestInSeries(tx, game);
-        if (await this.rematchOfferStands(game, requesterId)) await this.startRematch(tx, game, fx);
+        const stands = offerStands(game, requesterId);
+        if (stands === null) return;
+        if (stands) await this.startRematch(tx, game, fx);
         else await this.withdrawRematch(tx, game, userId, fx);
       } else {
         await gameRepository.setRematchRequest(tx, gameId, null);
@@ -107,12 +113,57 @@ export class RematchService {
    * one instance (worker/index.ts), which is this one, as the accepting
    * player's socket is here; only while another instance runs too (a
    * deploy switching over) may the sender's socket be on it, and then being
-   * on the site at all counts.
+   * on the site at all counts: `elsewhere` is Redis's answer to that, and
+   * the result null while it hasn't been asked (see withOfferCheck).
    */
-  private async rematchOfferStands(game: LiveGame, requesterId: number): Promise<boolean> {
+  private rematchOfferStands(
+    game: LiveGame,
+    requesterId: number,
+    elsewhere: { userId: number; present: boolean } | null
+  ): boolean | null {
     if (this.hub.localCount(topics.gameUser(game.id, requesterId)) > 0) return true;
     if (!this.hub.othersAlive) return false;
-    return this.hub.isPresent("notifications", requesterId).catch(() => false);
+    return elsewhere?.userId === requesterId ? elsewhere.present : null;
+  }
+
+  /**
+   * Runs a rematch action that may have to know whether an offer stands
+   * (rematchOfferStands, as `offerStands`). Whether its sender is on the
+   * site through another instance is Redis's to say, and Redis isn't asked
+   * while the game's row is locked: `offerStands` then answers null, `fn`
+   * returns having written nothing, and it runs again in a transaction of
+   * its own once Redis has answered. If Redis can't say, the action fails
+   * and the offer stays as it was: one taken for withdrawn couldn't be
+   * sent again (see requestRematch).
+   */
+  private async withOfferCheck(
+    gameId: number,
+    fn: (
+      tx: TxClient,
+      game: LiveGame,
+      fx: TxEffects,
+      offerStands: (game: LiveGame, requesterId: number) => boolean | null
+    ) => Promise<void>
+  ): Promise<void> {
+    /** Runs `fn`; the player Redis has to be asked about, if it stopped for that */
+    const attempt = async (elsewhere: { userId: number; present: boolean } | null) => {
+      const asked: { userId?: number } = {};
+      await this.run(gameId, (tx, game, fx) =>
+        fn(tx, game, fx, (current, requesterId) => {
+          const stands = this.rematchOfferStands(current, requesterId, elsewhere);
+          if (stands === null) asked.userId = requesterId;
+          return stands;
+        })
+      );
+      return asked.userId;
+    };
+    const userId = await attempt(null);
+    if (userId === undefined) return;
+    const present = await this.hub.isPresent("notifications", userId).catch((err) => {
+      this.log.error({ err, gameId }, "Couldn't check whether a rematch offer's sender is still here");
+      throw new AppError("The rematch couldn't be started just now. Try again.", "SERVICE_UNAVAILABLE", 503);
+    });
+    await attempt({ userId, present });
   }
 
   /** Drops a rematch offer whose sender has left (see rematchOfferStands), telling `userId`, who answered it. */
@@ -132,6 +183,11 @@ export class RematchService {
     // In a series the next game follows the series' colours; otherwise
     // (and after a series is over) colours swap
     const series = await nextSeriesGame(tx, game);
+    // Again, now that the series is locked: a later game of it is started
+    // under that lock, so none can appear after this look. The callers'
+    // look came before the lock, and missed a game that was started and
+    // ended since
+    await assertLatestInSeries(tx, game);
     const next = series?.next ?? null;
     const whiteId = next ? next.whiteId : game.blackId;
     // Time odds belong to the players, not the colours: each keeps their clock

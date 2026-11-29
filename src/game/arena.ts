@@ -129,7 +129,9 @@ export function compareStanding(
  * and paired from the top, each player with the nearest one below them they
  * may play. Two players may not play when one has blocked the other
  * (`blocked`), and are kept apart when they have just played each other, as
- * long as either has someone else to play in this round. With an odd number
+ * long as either has someone else to play in this round: when the only
+ * players left for someone are ones they can't or shouldn't meet, a pair
+ * made above them is split so that all four get a game. With an odd number
  * the last one left sits out, unless they sat out longest already: the
  * player waiting longest is paired first when the count is odd, so nobody
  * sits out twice in a row.
@@ -158,19 +160,51 @@ export function pairArena(
 
   const justPlayed = (a: WaitingPlayer, b: WaitingPlayer) =>
     a.lastOpponentId === b.userId || b.lastOpponentId === a.userId;
-  const pairs: ArenaPairing[] = [];
+  const fits = (a: WaitingPlayer, b: WaitingPlayer) => !blocked(a.userId, b.userId) && !justPlayed(a, b);
+  const pairs: [WaitingPlayer, WaitingPlayer][] = [];
   const left = order;
   while (left.length > 1) {
     const player = left.shift()!;
-    // First someone they haven't just played; a repeat only when nobody
-    // else is left for them
-    let index = left.findIndex((other) => !blocked(player.userId, other.userId) && !justPlayed(player, other));
-    if (index === -1) index = left.findIndex((other) => !blocked(player.userId, other.userId));
+    // First someone they haven't just played
+    let index = left.findIndex((other) => fits(player, other));
+    if (index === -1) {
+      // Whom they would meet again; or, blocked, the last one left (both
+      // would sit out). If a pair made above can take the two in, one
+      // each, it does
+      const again = left.findIndex((other) => !blocked(player.userId, other.userId));
+      const other = again !== -1 ? again : left.length === 1 ? 0 : -1;
+      if (other !== -1 && split(pairs, player, left[other]!, fits)) {
+        left.splice(other, 1);
+        continue;
+      }
+      // A repeat only when nobody else is there for them
+      index = again;
+    }
     if (index === -1) continue; // blocked with everyone still waiting: sits out
     const [opponent] = left.splice(index, 1) as [WaitingPlayer];
-    pairs.push(colours(player, opponent, coin));
+    pairs.push([player, opponent]);
   }
-  return pairs;
+  return pairs.map(([a, b]) => colours(a, b, coin));
+}
+
+/**
+ * Replaces the latest of `pairs` whose two players fit `first` and `second`
+ * (one each) by those two pairs. Returns whether one was found.
+ */
+function split(
+  pairs: [WaitingPlayer, WaitingPlayer][],
+  first: WaitingPlayer,
+  second: WaitingPlayer,
+  fits: (a: WaitingPlayer, b: WaitingPlayer) => boolean
+): boolean {
+  for (let i = pairs.length - 1; i >= 0; i--) {
+    const [a, b] = pairs[i]!;
+    const [withFirst, withSecond] = fits(a, first) && fits(b, second) ? [a, b] : [b, a];
+    if (!fits(withFirst, first) || !fits(withSecond, second)) continue;
+    pairs.splice(i, 1, [withFirst, first], [withSecond, second]);
+    return true;
+  }
+  return false;
 }
 
 /** White goes to whoever has had it less often; a coin toss when that's even. */

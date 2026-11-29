@@ -95,8 +95,11 @@ test("with other instances alive, remote answers are reused for a while", async 
   heard();
 
   assert.deepEqual([...(await hub.presentUserIds("notifications", [2, 3, 4]))], [2]);
-  // One read per user, plus one liveness read for the instances found
-  assert.equal(redis.commands.length, 4);
+  // One read per user, plus one liveness read for the instances found, and
+  // the dead instance's member is removed so later polls don't read it again
+  assert.equal(redis.commands.length, 5);
+  assert.equal(redis.commands.filter((c) => c === "ZREM").length, 1);
+  assert.deepEqual(sets["presence:notifications:3"], []);
 
   // The same users again soon (another friends list, the next poll): no Redis
   redis.commands.length = 0;
@@ -113,7 +116,8 @@ test("with other instances alive, remote answers are reused for a while", async 
   heard();
   redis.commands.length = 0;
   assert.deepEqual([...(await hub.presentUserIds("notifications", [2, 3, 4]))], []);
-  assert.equal(redis.commands.length, 4);
+  // Nobody is listed any more: no instance's liveness to read
+  assert.equal(redis.commands.length, 3);
 });
 
 test("a socket on this instance counts at once, whatever was cached", async (t) => {

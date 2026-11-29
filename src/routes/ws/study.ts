@@ -46,12 +46,6 @@ export async function studyWebSocketRoute(fastify: FastifyInstance) {
       // trickle (see limitedSync)
       const syncState = limitedSync(socket, request.log, sendState);
 
-      onValidatedMessage(socket, studyClientMessageSchema, request.log, async (message) => {
-        if (message.type === "sync") return syncState();
-        if (message.type === "chat") return study.sendChat(roomId, user.id, message.text);
-        await study.apply(roomId, user.id, message);
-      });
-
       // Also keeps out the players of a linked game while it is being
       // played (StudyService.isMember): the room doesn't exist for them
       try {
@@ -61,6 +55,14 @@ export async function studyWebSocketRoute(fastify: FastifyInstance) {
         socket.close();
         return;
       }
+
+      // Only a member's messages are read. Anything sent before this point
+      // is dropped: the whole room is sent next, and the client goes by that
+      onValidatedMessage(socket, studyClientMessageSchema, request.log, async (message) => {
+        if (message.type === "sync") return syncState();
+        if (message.type === "chat") return study.sendChat(roomId, user.id, message.text);
+        await study.apply(roomId, user.id, message);
+      });
 
       await hub.attach(socket, {
         userId: user.id,

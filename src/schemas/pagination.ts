@@ -1,5 +1,8 @@
 import { z } from "zod";
 
+/** Digits only: parseInt alone reads "1abc" as 1. Anything else is NaN, which the number check refuses. */
+const wholeNumber = (val: string) => (/^\d+$/.test(val) ? parseInt(val, 10) : Number.NaN);
+
 /**
  * Reusable pagination schema with validation and transformation
  */
@@ -8,7 +11,7 @@ export const paginationSchema = z.object({
     .string()
     .optional()
     .default("1")
-    .transform((val) => parseInt(val, 10))
+    .transform(wholeNumber)
     .pipe(
       z
         .number()
@@ -20,7 +23,7 @@ export const paginationSchema = z.object({
     .string()
     .optional()
     .default("10")
-    .transform((val) => parseInt(val, 10))
+    .transform(wholeNumber)
     .pipe(
       z
         .number()

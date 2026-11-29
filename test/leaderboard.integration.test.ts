@@ -89,6 +89,8 @@ describe("leaderboard", { skip: !integrationEnabled && "TEST_POSTGRES_URL / TEST
     assert.deepEqual(before.body.data, []);
     assert.equal(before.body.me, null);
 
+    // Only a puzzle the rated feed gave is rated
+    await fetch(`http://${baseUrl}/api/puzzles?mode=rated`, { headers: { authorization: `Bearer ${solver.clerkId}` } });
     // Solving it move by move (seed06: b3g8 f8g8 h6f7); the server rates it
     const res = await fetch(`http://${baseUrl}/api/puzzles/seed06/check`, {
       method: "POST",
@@ -161,6 +163,7 @@ describe("leaderboard", { skip: !integrationEnabled && "TEST_POSTGRES_URL / TEST
     assert.ok(after.rating > 1495, `rating ${after.rating}`);
     assert.equal((await get(w.clerkId, "variant=bullet")).body.me.rank, 2);
 
+    await fetch(`http://${baseUrl}/api/puzzles?mode=rated`, { headers: { authorization: `Bearer ${b.clerkId}` } });
     const res = await fetch(`http://${baseUrl}/api/puzzles/seed06/check`, {
       method: "POST",
       headers: { authorization: `Bearer ${b.clerkId}`, "content-type": "application/json" },

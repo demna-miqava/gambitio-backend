@@ -286,7 +286,8 @@ export class StatsService {
    * downsampled to MAX_HISTORY_POINTS. For "all", the value is the average of
    * the three variant ratings at that time. A variant's rating after a game
    * is its current rating minus the changes of the games played after it,
-   * all of which are in the period too, so only the period's games are read.
+   * all of which are in the period too, so only the period's games are read
+   * (for one variant, only that variant's: the others don't change it).
    */
   private async history(userId: number, user: UserRatings, variant: TimeControl | null, since: Date) {
     const { rows } = await this.fastify.pg.query<{
@@ -302,13 +303,12 @@ export class StatsService {
            COALESCE(SUM(change) FILTER (WHERE variant = 'blitz') OVER w, 0)::int AS "laterBlitz",
            COALESCE(SUM(change) FILTER (WHERE variant = 'rapid') OVER w, 0)::int AS "laterRapid"
          FROM played
-         WHERE "createdAt" >= $3
+         WHERE "createdAt" >= $3 AND ($2::text IS NULL OR variant = $2::text)
          -- Every game after this one
          WINDOW w AS (ORDER BY "createdAt" DESC, id DESC ROWS BETWEEN UNBOUNDED PRECEDING AND 1 PRECEDING)
        )
        SELECT DISTINCT ON (day) "createdAt", "laterBullet", "laterBlitz", "laterRapid"
        FROM (SELECT *, ("createdAt" AT TIME ZONE 'UTC')::date AS day FROM later) r
-       WHERE ($2::text IS NULL OR variant = $2::text)
        ORDER BY day, "createdAt" DESC, id DESC`,
       [userId, variant, since]
     );
@@ -339,6 +339,11 @@ export class StatsService {
    * partial rating index over listed players only); the players below follow
    * from the number of listed players, which is cached for everyone (see
    * listedTotal). Results are cached with the rest of the stats.
+   *
+   * friendsRank is the place among the listed friends and the user
+   * together, so it runs from 1 to friendsCount + 1 (friendsCount doesn't
+   * count the user). A user who isn't listed gets the ranks their rating
+   * would have; the profile doesn't show a rank before the first rated game.
    */
   private async ranks(userId: number, variant: StatsVariant, rating: number) {
     const ratingExpr = (alias: string) =>

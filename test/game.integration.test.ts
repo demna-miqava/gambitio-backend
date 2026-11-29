@@ -49,6 +49,14 @@ describe("live games", { skip: !integrationEnabled && "TEST_POSTGRES_URL / TEST_
     return { w, b };
   };
 
+  /** A move each: from here the game can be resigned, drawn and rated */
+  const bothMove = async (w: TestSocket, b: TestSocket) => {
+    w.send(move("e2e4"));
+    await b.next("move", (m) => m.move.lan === "e2e4");
+    b.send(move("e7e5"));
+    await w.next("move", (m) => m.move.lan === "e7e5");
+  };
+
   const ratingOf = async (userId: number) =>
     (await app.pg.query(`SELECT "blitzRating" FROM users WHERE id = $1`, [userId])).rows[0].blitzRating;
 
@@ -123,6 +131,7 @@ describe("live games", { skip: !integrationEnabled && "TEST_POSTGRES_URL / TEST_
     assert.equal((await w.next("initial_game_state")).data.whitePlayer.provisional, true);
     await b.next("initial_game_state");
     const startedAt = Date.now();
+    await bothMove(w, b);
     w.send({ type: "resign" });
     await b.next("game_ended");
 
@@ -146,6 +155,7 @@ describe("live games", { skip: !integrationEnabled && "TEST_POSTGRES_URL / TEST_
     assert.equal(second.whiteProvisional, false);
     assert.equal(second.blackProvisional, true);
     const sockets2 = await joinGame(second.id);
+    await bothMove(sockets2.w, sockets2.b);
     sockets2.w.send({ type: "resign" });
     const ended = await sockets2.b.next("game_ended");
     assert.ok(ended.ratingChanges.blackRatingChange > 100);
@@ -230,6 +240,7 @@ describe("live games", { skip: !integrationEnabled && "TEST_POSTGRES_URL / TEST_
     assert.equal((await get()).numberOfGames, 0); // now cached
     const game = await newGame();
     const { w, b } = await joinGame(game.id);
+    await bothMove(w, b);
     w.send({ type: "resign" });
     await b.next("game_ended");
 
@@ -426,6 +437,7 @@ describe("live games", { skip: !integrationEnabled && "TEST_POSTGRES_URL / TEST_
   test("a player can't accept their own draw offer", async () => {
     const game = await newGame();
     const { w, b } = await joinGame(game.id);
+    await bothMove(w, b);
 
     w.send({ type: "draw_offer" });
     await b.next("draw_offer");
@@ -440,12 +452,13 @@ describe("live games", { skip: !integrationEnabled && "TEST_POSTGRES_URL / TEST_
   test("moving declines a pending draw offer", async () => {
     const game = await newGame();
     const { w, b } = await joinGame(game.id);
-    w.send(move("e2e4"));
-    await b.next("move");
+    await bothMove(w, b);
+    w.send(move("g1f3"));
+    await b.next("move", (m) => m.move.lan === "g1f3");
     w.send({ type: "draw_offer" });
     await b.next("draw_offer");
-    b.send(move("e7e5"));
-    await w.next("move");
+    b.send(move("b8c6"));
+    await w.next("move", (m) => m.move.lan === "b8c6");
     b.send({ type: "draw_response", accepted: true });
     assert.equal((await b.next("error")).data.code, "NO_DRAW_OFFER");
   });

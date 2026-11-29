@@ -215,7 +215,14 @@ export class FriendService {
     const exists = () =>
       new FriendRequestExistsError("Friend request already exists between these users");
     if (context.requestExists) throw exists();
-    if (await this.fastify.redis.exists(cooldownKey(senderId, receiverId))) throw cooldownError();
+    // Redis down: "try again in a moment", as withinLimit below answers
+    const coolingDown = await this.fastify.redis.exists(cooldownKey(senderId, receiverId)).catch((err) => {
+      throw Object.assign(
+        new AppError("This is unavailable for a moment. Try again shortly.", "SERVICE_UNAVAILABLE", 503),
+        { cause: err }
+      );
+    });
+    if (coolingDown) throw cooldownError();
     const allowed = await withinLimit(
       this.fastify.redis,
       `friendreq:sent:${senderId}`,
@@ -373,14 +380,36 @@ export class FriendService {
 
   /**
    * Delete a friendship between two users. Either user in the friendship can
-   * delete it.
+   * delete it. What only friends can have open between them goes too, and
+   * both are told: pending challenges (as when one is withdrawn) and puzzle
+   * duel invites (cancelled or declined, as the one unfriending would have).
    *
    * @throws {FriendNotFoundError} If users are not friends
    */
   async deleteFriendship(userId: number, friendId: number): Promise<void> {
-    if (!(await this.friendRepository.deleteFriendship(userId, friendId))) {
+    const removed = await this.friendRepository.deleteFriendship(userId, friendId);
+    if (!removed) {
       throw new FriendNotFoundError("Not friends with this user");
     }
     await this.notify(friendId, friendsUpdatedMessage("removed", { id: userId }));
+    const tell = (to: number, message: object) =>
+      this.fastify.hub
+        .publish(topics.notifications(to), message)
+        .catch((err) => this.fastify.log.error({ err, userId: to }, "Failed to publish after an unfriend"));
+    for (const { challengerId, challengedId } of removed.challenges) {
+      await tell(challengedId, { type: "challenge_cancelled", data: { challengerId } });
+      // "expired": the sender's waiting state clears without naming a decline
+      await tell(challengerId, { type: "challenge_declined", data: { challengedId, reason: "expired" } });
+    }
+    try {
+      const { incoming, outgoing } = await this.fastify.puzzleDuels.invites(userId);
+      // Answered or expired meanwhile: nothing left to close
+      await Promise.allSettled([
+        ...outgoing.filter((i) => i.to.id === friendId).map((i) => this.fastify.puzzleDuels.cancel(userId, i.id)),
+        ...incoming.filter((i) => i.from.id === friendId).map((i) => this.fastify.puzzleDuels.decline(userId, i.id)),
+      ]);
+    } catch (err) {
+      this.fastify.log.warn({ err, userId, friendId }, "Closing duel invites after an unfriend failed");
+    }
   }
 }

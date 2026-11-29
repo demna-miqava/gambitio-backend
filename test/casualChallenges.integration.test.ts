@@ -69,6 +69,11 @@ describe("casual challenges", { skip }, () => {
     await gb.next("initial_game_state");
 
     const before = await ratings();
+    // A move each: before that a resignation aborts the game
+    ga.send({ type: "move", move: { from: "e2", to: "e4" } });
+    await gb.next("move", (m) => m.move.lan === "e2e4");
+    gb.send({ type: "move", move: { from: "e7", to: "e5" } });
+    await ga.next("move", (m) => m.move.lan === "e7e5");
     gb.send({ type: "resign" });
     const ended = await ga.next("game_ended");
     assert.equal(ended.winnerId, alice.id);

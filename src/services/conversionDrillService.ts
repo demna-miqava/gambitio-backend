@@ -1,4 +1,4 @@
-import type { Queryable } from "../db.js";
+import type { FastifyInstance } from "fastify";
 import type { PlayerColor } from "../models/common.js";
 import type { EndReason, GameResult } from "../game/engine.js";
 import { AppError } from "../errors/AppError.js";
@@ -123,7 +123,7 @@ const drillNotFound = () => new AppError("Drill not found", "DRILL_NOT_FOUND", 4
  * schedules reviews.
  */
 export class ConversionDrillService {
-  constructor(private db: Queryable) {}
+  constructor(private db: FastifyInstance["pg"]) {}
 
   /** The player's drills, due ones first. */
   async list(userId: number): Promise<ConversionDrill[]> {
@@ -211,24 +211,31 @@ export class ConversionDrillService {
       [userId, gameId]
     );
     if (!found || !fen) return null;
-    const { rows } = await this.db.query<{ id: number }>(
-      `INSERT INTO conversion_drills ("userId", "gameId", ply, fen, color, "evalCp", "evalMate")
-       SELECT $1, $2, $3, $4, $5, $6, $7
-       WHERE (SELECT COUNT(*) FROM conversion_drills WHERE "userId" = $1) < $8
-       ON CONFLICT ("userId", "gameId") DO NOTHING
-       RETURNING id`,
-      [
-        userId,
-        gameId,
-        found.ply,
-        fen,
-        color,
-        "cp" in found.eval ? found.eval.cp : null,
-        "mate" in found.eval ? found.eval.mate : null,
-        MAX_DRILLS_PER_USER,
-      ]
-    );
-    return rows[0] ? this.get(userId, rows[0].id) : null;
+    const position = fen;
+    const drillId = await this.db.transact(async (tx) => {
+      // One at a time per player: drills saved at once would each count the
+      // others as not there yet and go past the limit together
+      await tx.query(`SELECT 1 FROM users WHERE id = $1 FOR NO KEY UPDATE`, [userId]);
+      const { rows } = await tx.query<{ id: number }>(
+        `INSERT INTO conversion_drills ("userId", "gameId", ply, fen, color, "evalCp", "evalMate")
+         SELECT $1, $2, $3, $4, $5, $6, $7
+         WHERE (SELECT COUNT(*) FROM conversion_drills WHERE "userId" = $1) < $8
+         ON CONFLICT ("userId", "gameId") DO NOTHING
+         RETURNING id`,
+        [
+          userId,
+          gameId,
+          found.ply,
+          position,
+          color,
+          "cp" in found.eval ? found.eval.cp : null,
+          "mate" in found.eval ? found.eval.mate : null,
+          MAX_DRILLS_PER_USER,
+        ]
+      );
+      return rows[0]?.id ?? null;
+    });
+    return drillId === null ? null : this.get(userId, drillId);
   }
 
   /**
@@ -241,25 +248,25 @@ export class ConversionDrillService {
     attempt: { success: boolean; moves: number },
     now = new Date()
   ): Promise<ConversionDrill> {
-    // The update only applies to the streak it was worked out from: two
-    // attempts at once each count, the second redone from the first's streak
-    for (;;) {
-      const { rows: current } = await this.db.query<{ streak: number }>(
-        `SELECT streak FROM conversion_drills WHERE id = $1 AND "userId" = $2`,
+    // The drill's row is held from reading its streak to writing the next
+    // one: two attempts at once each count, the second from the first's streak
+    await this.db.transact(async (tx) => {
+      const { rows: current } = await tx.query<{ streak: number }>(
+        `SELECT streak FROM conversion_drills WHERE id = $1 AND "userId" = $2 FOR UPDATE`,
         [drillId, userId]
       );
       if (!current[0]) throw drillNotFound();
       const due = nextDue(now, attempt.success, current[0].streak);
-      const { rowCount } = await this.db.query(
+      await tx.query(
         `UPDATE conversion_drills SET attempts = attempts + 1, successes = successes + $3::int,
            streak = $4, "dueAt" = $5, "lastAttemptAt" = $6,
            "bestMoves" = CASE WHEN $3::int = 1 THEN LEAST(COALESCE("bestMoves", $7::smallint), $7::smallint)
                          ELSE "bestMoves" END
-         WHERE id = $1 AND "userId" = $2 AND streak = $8`,
-        [drillId, userId, attempt.success ? 1 : 0, due.streak, due.dueAt, now, attempt.moves, current[0].streak]
+         WHERE id = $1 AND "userId" = $2`,
+        [drillId, userId, attempt.success ? 1 : 0, due.streak, due.dueAt, now, attempt.moves]
       );
-      if (rowCount) return this.get(userId, drillId);
-    }
+    });
+    return this.get(userId, drillId);
   }
 
   /** Drops a drill the player doesn't want (the game stays scanned). */

@@ -524,11 +524,21 @@ export class RealtimeHub {
     const others = [...new Set(memberLists.flat().map(instanceOf))].filter((id) => id !== this.instanceId);
     const flags = others.length > 0 ? await this.redis.mGet(others.map(instanceKey)) : [];
     const alive = new Set(others.filter((_, i) => flags[i] !== null));
+    const stale: { key: string; members: string[] }[] = [];
     remote.forEach((userId, i) => {
-      const isPresent = memberLists[i]!.some((member) => alive.has(instanceOf(member)));
+      const members = memberLists[i]!;
+      const isPresent = members.some((member) => alive.has(instanceOf(member)));
       if (isPresent) present.add(userId);
       this.cacheRemotePresence(`${kind}:${userId}`, isPresent, now);
+      const gone = members.filter((member) =>
+        instanceOf(member) === this.instanceId ? !this.localMembers.has(member) : !alive.has(instanceOf(member))
+      );
+      if (gone.length > 0) stale.push({ key: presenceKey(kind, userId), members: gone });
     });
+    // Members of dead instances (and this one's leftovers) are removed as
+    // they are found, as liveMembers does: otherwise they are read again,
+    // with their instances' liveness, on every poll for as long as the set lives
+    await Promise.all(stale.map(({ key, members }) => this.redis.zRem(key, members).catch(() => {})));
     return present;
   }
 

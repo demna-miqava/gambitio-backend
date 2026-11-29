@@ -21,8 +21,9 @@ const puzzlesQuery = z.object({
   /**
    * ascending: easiest first (Rush / Survival), solutions included.
    * rated: Infinite mode, starts near the user's puzzle rating, skips
-   * puzzles already attempted, and sends no solutions. The two modes serve
-   * disjoint halves of the puzzles (see RATED_POOL_SQL).
+   * puzzles already attempted, and sends no solutions. A cursor far above
+   * the rating isn't followed (see PuzzleService.findPage). The two modes
+   * serve disjoint halves of the puzzles (see RATED_POOL_SQL).
    */
   mode: z.enum(["ascending", "rated"]).default("ascending"),
 });
@@ -89,7 +90,8 @@ export async function puzzleRoutes(fastify: FastifyInstance) {
    * Rated mode (Infinite). The user's moves so far; the server answers with
    * the reply to play ({ result: "continue", line }) or the outcome with the
    * full solution and the rating change ({ result: "solved" | "failed",
-   * line, attempt }). Only the first outcome on a puzzle is rated.
+   * line, attempt }). Only the first outcome on a puzzle is rated, and only
+   * if GET /puzzles?mode=rated gave the puzzle to this user.
    */
   fastify.post(
     "/puzzles/:id/check",

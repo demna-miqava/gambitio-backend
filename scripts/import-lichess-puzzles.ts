@@ -55,7 +55,8 @@ export async function refreshThemeCounts(client: pg.Client | pg.PoolClient): Pro
     );
     await client.query("COMMIT");
   } catch (err) {
-    await client.query("ROLLBACK");
+    // A failed ROLLBACK (the connection is gone) mustn't hide why
+    await client.query("ROLLBACK").catch(() => {});
     throw err;
   }
 }
@@ -80,7 +81,7 @@ async function main() {
   }
 }
 
-async function importFile(client: pg.Client, file: string, limit: number) {
+export async function importFile(client: pg.Client | pg.PoolClient, file: string, limit: number) {
   let batch: [string, string, string, number, string[]][] = [];
   let imported = 0;
 
@@ -92,12 +93,23 @@ async function importFile(client: pg.Client, file: string, limit: number) {
       const b = i * 5;
       return `($${b + 1}, $${b + 2}, $${b + 3}, $${b + 4}, $${b + 5})`;
     });
-    await client.query(
-      `INSERT INTO puzzles (id, fen, moves, rating, themes) VALUES ${placeholders.join(",")}
-       ON CONFLICT (id) DO UPDATE SET fen = EXCLUDED.fen, moves = EXCLUDED.moves,
-         rating = EXCLUDED.rating, themes = EXCLUDED.themes`,
-      values
-    );
+    // In a transaction for SET LOCAL: the app's statement timeout may be the
+    // role's default (ensureSessionTimeouts), and a batch that waits behind
+    // the app's own writes can outlast it
+    await client.query("BEGIN");
+    try {
+      await client.query("SET LOCAL statement_timeout = 0");
+      await client.query(
+        `INSERT INTO puzzles (id, fen, moves, rating, themes) VALUES ${placeholders.join(",")}
+         ON CONFLICT (id) DO UPDATE SET fen = EXCLUDED.fen, moves = EXCLUDED.moves,
+           rating = EXCLUDED.rating, themes = EXCLUDED.themes`,
+        values
+      );
+      await client.query("COMMIT");
+    } catch (err) {
+      await client.query("ROLLBACK").catch(() => {});
+      throw err;
+    }
     imported += batch.length;
     batch = [];
     process.stdout.write(`\rImported ${imported}`);
@@ -108,9 +120,12 @@ async function importFile(client: pg.Client, file: string, limit: number) {
     if (line.startsWith("PuzzleId") || !line.trim()) continue;
     const [id, fen, moves, rating, , , , themes] = line.split(",");
     if (!id || !fen || !moves || !rating) continue;
+    // One rating that isn't a whole number would fail its whole batch
+    const ratingValue = Number(rating);
+    if (!Number.isInteger(ratingValue)) continue;
     const puzzle = toSolverFirst(fen, moves.split(" "));
     if (!puzzle) continue;
-    batch.push([id, puzzle.fen, puzzle.moves, Number(rating), themes ? themes.split(" ") : []]);
+    batch.push([id, puzzle.fen, puzzle.moves, ratingValue, themes ? themes.split(" ") : []]);
     if (batch.length >= BATCH_SIZE) await flush();
     if (imported + batch.length >= limit) break;
   }

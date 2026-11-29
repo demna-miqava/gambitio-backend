@@ -5,7 +5,8 @@ import { REPERTOIRE_CHECK_GAMES, RepertoireService } from "../services/repertoir
 import { MAX_LINE_PLIES } from "../game/repertoire.js";
 
 const color = z.enum(["white", "black"]);
-const name = z.string().trim().min(1).max(80);
+// Postgres text can't hold a NUL
+const name = z.string().trim().min(1).max(80).regex(/^[^\u0000]*$/);
 const lineParams = z.object({ id: z.coerce.number().int().positive().max(2_147_483_647) });
 
 const createLineSchema = z

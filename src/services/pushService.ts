@@ -1,4 +1,5 @@
 import https from "node:https";
+import { ECDH } from "node:crypto";
 import type { FastifyInstance } from "fastify";
 import webpush from "web-push";
 import { AppError } from "../errors/AppError.js";
@@ -69,6 +70,23 @@ export function isPushServiceEndpoint(endpoint: string): boolean {
   if (url.protocol !== "https:" || url.port !== "" || url.username !== "" || url.password !== "") return false;
   const host = url.hostname.toLowerCase();
   return PUSH_HOSTS.some((allowed) => (allowed.startsWith(".") ? host.endsWith(allowed) : host === allowed));
+}
+
+/**
+ * Whether a message can be encrypted for these keys at all: a point on the
+ * P-256 curve (65 bytes, uncompressed) and a secret of at least 16 bytes,
+ * which is what web-push asks for. Anything else fails before a request is
+ * made, every time.
+ */
+export function hasUsableKeys(keys: { p256dh: string; auth: string }): boolean {
+  const publicKey = Buffer.from(keys.p256dh, "base64url");
+  if (publicKey.length !== 65 || Buffer.from(keys.auth, "base64url").length < 16) return false;
+  try {
+    ECDH.convertKey(publicKey, "prime256v1");
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 /** Browsers a user can have notifications on at once; the oldest go first */
@@ -162,20 +180,33 @@ export class PushService {
     if (!isPushServiceEndpoint(subscription.endpoint)) {
       throw new AppError("This browser's push service isn't supported", "PUSH_ENDPOINT_NOT_ALLOWED", 400);
     }
+    if (!hasUsableKeys(subscription)) {
+      throw new AppError("This browser's push keys can't be used", "PUSH_KEYS_INVALID", 400);
+    }
     // Saved again (every sign-in does): failures from before start over, and
-    // a new id puts it last in line for the eviction below, which keeps the
-    // browsers saved most recently rather than those added most recently
-    await this.fastify.pg.query(
-      `INSERT INTO push_subscriptions ("userId", endpoint, p256dh, auth)
-       VALUES ($1, $2, $3, $4)
-       ON CONFLICT (endpoint) DO UPDATE SET
-         "userId" = EXCLUDED."userId", p256dh = EXCLUDED.p256dh, auth = EXCLUDED.auth, failures = 0,
-         id = nextval(pg_get_serial_sequence('push_subscriptions', 'id'))`,
-      [userId, subscription.endpoint, subscription.p256dh, subscription.auth]
+    // "createdAt" becomes now, which puts it last in line for the eviction
+    // below: that keeps the browsers saved most recently rather than those
+    // added most recently. Updated first, because an INSERT takes an id from
+    // the sequence even when it ends in ON CONFLICT.
+    const values = [userId, subscription.endpoint, subscription.p256dh, subscription.auth];
+    const saved = await this.fastify.pg.query(
+      `UPDATE push_subscriptions SET "userId" = $1, p256dh = $3, auth = $4, failures = 0, "createdAt" = now()
+       WHERE endpoint = $2`,
+      values
     );
+    if (saved.rowCount === 0) {
+      await this.fastify.pg.query(
+        `INSERT INTO push_subscriptions ("userId", endpoint, p256dh, auth)
+         VALUES ($1, $2, $3, $4)
+         ON CONFLICT (endpoint) DO UPDATE SET
+           "userId" = EXCLUDED."userId", p256dh = EXCLUDED.p256dh, auth = EXCLUDED.auth, failures = 0,
+           "createdAt" = now()`,
+        values
+      );
+    }
     await this.fastify.pg.query(
       `DELETE FROM push_subscriptions WHERE "userId" = $1 AND id NOT IN (
-         SELECT id FROM push_subscriptions WHERE "userId" = $1 ORDER BY id DESC LIMIT $2)`,
+         SELECT id FROM push_subscriptions WHERE "userId" = $1 ORDER BY "createdAt" DESC, id DESC LIMIT $2)`,
       [userId, MAX_SUBSCRIPTIONS_PER_USER]
     );
   }
@@ -227,6 +258,15 @@ export class PushService {
             const status = (err as { statusCode?: number }).statusCode;
             if (isGone(status, subscription.endpoint)) {
               await this.fastify.pg.query(`DELETE FROM push_subscriptions WHERE id = $1`, [subscription.id]);
+              return;
+            }
+            // No answer from a push service, and none will ever be asked
+            // with these keys (unless the browser saved new ones meanwhile)
+            if (status === undefined && !hasUsableKeys(subscription)) {
+              await this.fastify.pg.query(
+                `DELETE FROM push_subscriptions WHERE id = $1 AND p256dh = $2 AND auth = $3`,
+                [subscription.id, subscription.p256dh, subscription.auth]
+              );
               return;
             }
             if (countsAsFailure(status)) {

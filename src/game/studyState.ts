@@ -1,5 +1,6 @@
 import { Chess } from "chess.js";
 import { AppError } from "../errors/AppError.js";
+import { stripInvisibleText } from "./chatText.js";
 
 /**
  * The shared analysis of a study room: a move tree with comments and
@@ -212,6 +213,7 @@ export function applyStudyOp(current: StudyState, op: StudyOp): { state: StudySt
       if (!UCI.test(op.uci)) throw invalid("Illegal move");
       const existing = existingChild(state, parent, op.uci);
       if (existing) {
+        if (state.cursor === existing) return { state, change: { kind: "none" } };
         state.cursor = existing;
         return { state, change: { kind: "cursor", cursor: existing } };
       }
@@ -236,7 +238,9 @@ export function applyStudyOp(current: StudyState, op: StudyOp): { state: StudySt
     }
     case "comment": {
       const node = nodeOf(state, op.nodeId);
-      const text = op.text.trim();
+      // Cleaned as chat is (control and invisible characters, text-direction
+      // overrides); line breaks stay
+      const text = stripInvisibleText(op.text).trim();
       if (text.length > MAX_COMMENT_LENGTH) throw invalid("Comment is too long");
       if (node.comment === text) return { state, change: { kind: "none" } };
       const changed = (state.nodes[node.id] = { ...node, comment: text });

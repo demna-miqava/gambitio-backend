@@ -556,8 +556,39 @@ export async function createGame(
  * locks queue rows first.
  */
 export async function dequeuePlayers(tx: Queryable, playerIds: number[]): Promise<void> {
-  await tx.query(`DELETE FROM matchmaking WHERE "userId" = ANY($1)`, [playerIds]);
+  await tx.query(`WITH ${dequeueSql("$1")} SELECT 1`, [playerIds]);
 }
+
+/**
+ * CTEs (`queued`, `dequeued`) that delete the queue rows of the players in
+ * the parameter `ids`, for a statement that does dequeuePlayers' work in a
+ * round trip of its own.
+ *
+ * The rows are locked in id order before any is deleted: the order every
+ * path that takes several queue rows uses (a tournament's pairing pass
+ * too), so two of them wait for each other instead of deadlocking. A plain
+ * DELETE takes them in whatever order its scan meets them. Joined on
+ * "userId": a search started again meanwhile has a new id, and still goes.
+ */
+export const dequeueSql = (ids: string) => `queued AS MATERIALIZED (
+    SELECT "userId" FROM matchmaking WHERE "userId" = ANY(${ids}) ORDER BY id FOR UPDATE
+  ), dequeued AS (
+    DELETE FROM matchmaking m USING queued q WHERE m."userId" = q."userId"
+  )`;
+
+/**
+ * CTEs (`open`, `dropped`) that delete every open challenge of the players
+ * in the parameter `ids` while `condition` holds; `dropped` has the deleted
+ * rows. Locked in id order first, as every path that deletes several
+ * challenges does (see dequeueSql for why).
+ */
+export const dropChallengesSql = (ids: string, condition = "TRUE") => `open AS MATERIALIZED (
+    SELECT id FROM challenges
+    WHERE ("challengerId" = ANY(${ids}) OR "challengedId" = ANY(${ids})) AND ${condition}
+    ORDER BY id FOR UPDATE
+  ), dropped AS (
+    DELETE FROM challenges c USING open o WHERE c.id = o.id RETURNING c.*
+  )`;
 
 /**
  * Deletes every open challenge of players who are now in a game, and returns
@@ -567,8 +598,7 @@ export async function dequeuePlayers(tx: Queryable, playerIds: number[]): Promis
  */
 export async function dropChallengesOf(tx: Queryable, playerIds: number[]): Promise<DroppedChallenge[]> {
   const { rows } = await tx.query<DroppedChallenge>(
-    `DELETE FROM challenges WHERE "challengerId" = ANY($1) OR "challengedId" = ANY($1)
-     RETURNING "challengerId", "challengedId"`,
+    `WITH ${dropChallengesSql("$1")} SELECT "challengerId", "challengedId" FROM dropped`,
     [playerIds]
   );
   return rows;

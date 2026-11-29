@@ -412,7 +412,7 @@ export async function nextSeriesGame(
 
 export interface HeadToHead {
   opponent: { id: number; username: string; avatarUrl: string | null };
-  /** From the asking player's side; rated games only, aborted games left out */
+  /** From the asking player's side: their finished games, rated or not; aborted, bot and table games left out */
   wins: number;
   draws: number;
   losses: number;
@@ -613,15 +613,24 @@ export class SeriesService {
     if (blocks.byFirst || blocks.bySecond) return end("abandoned");
     const number = series.gamesPlayed + 1;
     const colors = seriesColors(series, number);
-    const game = await createGame(tx, {
-      ...colors,
-      time: series.time,
-      increment: series.increment,
-      odds: seriesOdds(series, colors),
-      rated: series.rated,
-      openingId: series.openingId,
-      series: { id: series.id, game: number },
-    });
+    let game: LiveGame;
+    try {
+      game = await createGame(tx, {
+        ...colors,
+        time: series.time,
+        increment: series.increment,
+        odds: seriesOdds(series, colors),
+        rated: series.rated,
+        openingId: series.openingId,
+        series: { id: series.id, game: number },
+      });
+    } catch (error) {
+      // A player whose account is gone never comes back: the match ends
+      // where it stands, instead of failing again on every sweep until its
+      // time is up
+      if (error instanceof AppError && error.code === "USER_NOT_FOUND") return end("abandoned");
+      throw error;
+    }
     // The two are playing now, so their open challenges go
     const dropped = await dropChallengesOf(tx, [game.whiteId, game.blackId]);
     return { kind: "started", game, messages: await linkNextGame(tx, previous.id, game), dropped };

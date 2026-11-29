@@ -114,6 +114,10 @@ describe("puzzles", { skip: !integrationEnabled && "TEST_POSTGRES_URL / TEST_RED
       id,
       rating,
     ]);
+  /** The rated feed gives the user its puzzles (seed06 among them): only those are rated */
+  const served = async (clerkId: string) => {
+    assert.ok((await list(clerkId, { mode: "rated", limit: "10" })).ids.includes("seed06"));
+  };
   const ratingRow = async (id: number) =>
     (
       await app.pg.query(
@@ -145,6 +149,7 @@ describe("puzzles", { skip: !integrationEnabled && "TEST_POSTGRES_URL / TEST_RED
 
   test("the server checks each move: a reply to continue, then the rated outcome", async () => {
     await setPuzzleRating(user.id, 1200);
+    await served(user.clerkId);
     const first = await check(user.clerkId, "seed06", ["b3g8"]);
     assert.equal(first.statusCode, 200, first.body);
     assert.deepEqual(first.json(), { result: "continue", line: ["b3g8", "f8g8"] });
@@ -166,6 +171,7 @@ describe("puzzles", { skip: !integrationEnabled && "TEST_POSTGRES_URL / TEST_RED
 
   test("a wrong move fails the puzzle, lowers the rating and reveals the solution", async () => {
     await setPuzzleRating(user.id, 1200);
+    await served(user.clerkId);
     const res = await failSeed06(user.clerkId);
     // 40 * (0 - 0.360) => -14
     assert.deepEqual(res.json(), {
@@ -183,17 +189,20 @@ describe("puzzles", { skip: !integrationEnabled && "TEST_POSTGRES_URL / TEST_RED
 
   test("only the first outcome on a puzzle is rated", async () => {
     await setPuzzleRating(user.id, 1200);
+    await served(user.clerkId);
     assert.equal((await failSeed06(user.clerkId)).json().attempt.ratingChange, -14);
     const again = await solveSeed06(user.clerkId);
     assert.deepEqual(again.json().attempt, { rated: false, puzzleRating: 1186, highestPuzzleRating: 1200, ratingChange: 0 });
     assert.deepEqual(await ratingRow(user.id), { puzzleRating: 1186, highestPuzzleRating: 1200, puzzleAttempts: 1 });
     // Another user's first outcome is rated independently
     const other = await createUser(app, "other");
+    await served(other.clerkId);
     assert.equal((await solveSeed06(other.clerkId)).json().attempt.rated, true);
   });
 
   test("revealing the solution before the end counts as a miss", async () => {
     await setPuzzleRating(user.id, 1200);
+    await served(user.clerkId);
     const res = await reveal(user.clerkId, "seed06");
     assert.equal(res.statusCode, 200, res.body);
     assert.equal(res.json().result, "failed");
@@ -205,6 +214,7 @@ describe("puzzles", { skip: !integrationEnabled && "TEST_POSTGRES_URL / TEST_RED
 
   test("concurrent duplicate outcomes are rated once", async () => {
     await setPuzzleRating(user.id, 1200);
+    await served(user.clerkId);
     const results = await Promise.all(
       Array.from({ length: 6 }, (_, i) => (i % 2 === 0 ? solveSeed06 : failSeed06)(user.clerkId))
     );
@@ -304,6 +314,7 @@ describe("puzzles", { skip: !integrationEnabled && "TEST_POSTGRES_URL / TEST_RED
     });
     const gameStats = await app.redis.hGet(`stats:${user.id}`, "summary");
     assert.ok(gameStats);
+    await served(user.clerkId);
     await solveSeed06(user.clerkId); // clears the cached puzzle card
     assert.deepEqual((await summary()).json().puzzle, {
       rating: 1226,

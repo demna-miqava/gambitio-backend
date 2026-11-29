@@ -1,4 +1,5 @@
 import type { FastifyInstance } from "fastify";
+import type { Queryable } from "../db.js";
 import { AppError } from "../errors/AppError.js";
 import { topics, type RealtimeHub } from "../realtime/hub.js";
 import { friendsUpdatedMessage } from "./friendService.js";
@@ -87,10 +88,11 @@ export class ModerationService {
   }
 
   /**
-   * Blocks a player. Also ends their friendship and withdraws the friend
-   * requests and challenges between the two, in the same transaction, so
-   * nothing from before the block is left to answer. Blocking someone who
-   * is already blocked changes nothing.
+   * Blocks a player. Also ends their friendship, withdraws the friend
+   * requests, challenges and puzzle duel invites between the two and takes
+   * the blocked player out of the blocker's own study rooms, in the same
+   * transaction, so nothing from before the block is left to answer.
+   * Blocking someone who is already blocked changes nothing.
    */
   async block(blockerId: number, blockedId: number): Promise<void> {
     if (blockerId === blockedId) throw new AppError("You can't block yourself", "SELF_BLOCK", 400);
@@ -144,20 +146,44 @@ export class ModerationService {
         [blockerId, blockedId]
       );
       const { rows: challenges } = await tx.query<{ challengerId: number; challengedId: number }>(
-        `DELETE FROM challenges
-         WHERE ("challengerId" = $1 AND "challengedId" = $2) OR ("challengerId" = $2 AND "challengedId" = $1)
-         RETURNING "challengerId", "challengedId"`,
+        // In id order, as every path that drops several challenges (dropChallengesSql)
+        `WITH open AS MATERIALIZED (
+           SELECT id FROM challenges
+           WHERE ("challengerId" = $1 AND "challengedId" = $2) OR ("challengerId" = $2 AND "challengedId" = $1)
+           ORDER BY id FOR UPDATE
+         )
+         DELETE FROM challenges c USING open o WHERE c.id = o.id
+         RETURNING c."challengerId", c."challengedId"`,
         [blockerId, blockedId]
       );
       // Table games waiting for one of them to confirm: declined, so the
       // game stays the recorder's alone (src/services/tableGameService.ts)
-      await tx.query(
+      const { rows: tableGames } = await tx.query<{ gameId: number; friendId: number; recorderId: number }>(
         `UPDATE table_game_requests SET status = 'declined'
          WHERE status = 'pending'
-           AND (("recorderId" = $1 AND "friendId" = $2) OR ("recorderId" = $2 AND "friendId" = $1))`,
+           AND (("recorderId" = $1 AND "friendId" = $2) OR ("recorderId" = $2 AND "friendId" = $1))
+         RETURNING "gameId", "friendId", "recorderId"`,
         [blockerId, blockedId]
       );
-      return { wereFriends: (friendships ?? 0) > 0, requests, challenges };
+      // Puzzle duel invites waiting between the two, closed as the blocker
+      // would have: withdrawn if they sent it, declined if they got it
+      const { rows: duelInvites } = await tx.query<{ id: number; status: string }>(
+        `UPDATE puzzle_duel_invites
+         SET status = CASE WHEN "senderId" = $1 THEN 'cancelled' ELSE 'declined' END
+         WHERE status = 'pending'
+           AND (("senderId" = $1 AND "recipientId" = $2) OR ("senderId" = $2 AND "recipientId" = $1))
+         RETURNING id, status`,
+        [blockerId, blockedId]
+      );
+      // The blocked player leaves the study rooms the blocker owns, as if
+      // removed by the owner. Rooms someone else owns are left as they are
+      const { rows: rooms } = await tx.query<{ roomId: number }>(
+        `DELETE FROM study_room_members m USING study_rooms r
+         WHERE r.id = m."roomId" AND r."ownerId" = $1 AND m."userId" = $2
+         RETURNING m."roomId"`,
+        [blockerId, blockedId]
+      );
+      return { wereFriends: (friendships ?? 0) > 0, requests, challenges, tableGames, duelInvites, rooms };
     });
 
     // What the blocked player sees is what they would see had the blocker
@@ -182,6 +208,16 @@ export class ModerationService {
       // "expired": the sender's waiting state clears without naming a decline
       await tell(challengerId, { type: "challenge_declined", data: { challengedId, reason: "expired" } });
     }
+    for (const { gameId, friendId, recorderId } of dropped.tableGames) {
+      await this.fastify.tableGames.announce(friendId, recorderId, gameId, false);
+    }
+    for (const { id, status } of dropped.duelInvites) {
+      // As PuzzleDuelService.decline and cancel tell both sides
+      const closed = { type: "duel_invite_closed", data: { inviteId: id, status } };
+      await tell(blockedId, closed);
+      await tell(blockerId, closed);
+    }
+    for (const { roomId } of dropped.rooms) await this.fastify.study.announceRemoval(roomId, blockedId);
     await this.changed(blockerId);
   }
 
@@ -266,11 +302,8 @@ export class ModerationService {
       throw new AppError("This player hasn't written in that game's spectator chat", "NOT_IN_SPECTATOR_CHAT", 400);
     }
 
-    return this.fastify.pg.transact(async (tx) => {
-      // The reporter's row: two reports of theirs at once are checked one
-      // after the other, so a double submit doesn't file the same one twice
-      await tx.query(`SELECT 1 FROM users WHERE id = $1 FOR NO KEY UPDATE`, [reporterId]);
-      const { rows: recent } = await tx.query(
+    const assertNotRepeated = async (db: Queryable) => {
+      const { rows: recent } = await db.query(
         `SELECT 1 FROM user_reports
          WHERE "reporterId" = $1 AND "reportedId" = $2
            AND "createdAt" > now() - make_interval(hours => $3)
@@ -284,15 +317,25 @@ export class ModerationService {
           409
         );
       }
-      const allowed = await withinLimit(
-        this.fastify.redis,
-        `reports:${reporterId}`,
-        REPORTS_PER_DAY.max,
-        REPORTS_PER_DAY.windowSeconds
-      );
-      if (!allowed) {
-        throw new AppError("You've sent a lot of reports today. Try again tomorrow.", "REPORT_RATE_LIMITED", 429);
-      }
+    };
+    // Before the daily count, so a repeat doesn't use it up; and the count
+    // (Redis) before the transaction, so no row lock is held while it is asked
+    await assertNotRepeated(this.fastify.pg);
+    const allowed = await withinLimit(
+      this.fastify.redis,
+      `reports:${reporterId}`,
+      REPORTS_PER_DAY.max,
+      REPORTS_PER_DAY.windowSeconds
+    );
+    if (!allowed) {
+      throw new AppError("You've sent a lot of reports today. Try again tomorrow.", "REPORT_RATE_LIMITED", 429);
+    }
+
+    return this.fastify.pg.transact(async (tx) => {
+      // The reporter's row: two reports of theirs at once are checked one
+      // after the other, so a double submit doesn't file the same one twice
+      await tx.query(`SELECT 1 FROM users WHERE id = $1 FOR NO KEY UPDATE`, [reporterId]);
+      await assertNotRepeated(tx);
 
       const { rows } = await tx.query<{ id: number }>(
         // The latest messages of the game's chat, the room's, or the game's

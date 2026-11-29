@@ -1,6 +1,9 @@
 import { z } from "zod";
 import { paginationSchema } from "./pagination.js";
 
+/** Postgres text can't hold a NUL: refused here, or the query fails */
+const NO_NUL = /^[^\u0000]*$/;
+
 /**
  * Search query schema with pagination and search term validation
  */
@@ -9,6 +12,7 @@ export const suggestionsQuerySchema = z.object({
     .string()
     .min(2, "Search query must be at least 2 characters")
     .max(100, "Search query cannot exceed 100 characters")
+    .regex(NO_NUL, "Search query has a character that can't be used")
     .optional(),
 });
 
@@ -21,6 +25,7 @@ export const opponentsQuerySchema = paginationSchema.extend({
     .string()
     .trim()
     .max(100, "Search query cannot exceed 100 characters")
+    .regex(NO_NUL, "Search query has a character that can't be used")
     .optional()
     .transform((q) => q || undefined),
 });

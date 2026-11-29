@@ -44,22 +44,27 @@ export async function endgameRoutes(fastify: FastifyInstance) {
     async (request) => {
       const { exerciseId } = exerciseParams.parse(request.params);
       const { success, moves } = attemptSchema.parse(request.body);
-      const { rows } = await fastify.pg.query<ProgressRow>(
-        `INSERT INTO endgame_progress ("userId", "exerciseId", attempts, "completedAt", "bestMoves")
-         SELECT $1::int, $2::varchar, 1, CASE WHEN $3::boolean THEN now() END, CASE WHEN $3::boolean THEN $4::smallint END
-         WHERE EXISTS (SELECT 1 FROM endgame_progress WHERE "userId" = $1 AND "exerciseId" = $2)
-           OR (SELECT COUNT(*) FROM endgame_progress WHERE "userId" = $1) < $5
-         ON CONFLICT ("userId", "exerciseId") DO UPDATE SET
-           attempts = endgame_progress.attempts + 1,
-           "completedAt" = COALESCE(endgame_progress."completedAt", EXCLUDED."completedAt"),
-           "bestMoves" = CASE
-             WHEN NOT $3 THEN endgame_progress."bestMoves"
-             ELSE LEAST(COALESCE(endgame_progress."bestMoves", $4::smallint), $4::smallint)
-           END,
-           "updatedAt" = now()
-         RETURNING "exerciseId", attempts, "completedAt", "bestMoves"`,
-        [request.user!.id, exerciseId, success, moves, MAX_EXERCISES_PER_USER]
-      );
+      const { rows } = await fastify.pg.transact(async (tx) => {
+        // One at a time per player: first attempts at several exercises at
+        // once would each count the others as not there yet
+        await tx.query(`SELECT 1 FROM users WHERE id = $1 FOR NO KEY UPDATE`, [request.user!.id]);
+        return tx.query<ProgressRow>(
+          `INSERT INTO endgame_progress ("userId", "exerciseId", attempts, "completedAt", "bestMoves")
+           SELECT $1::int, $2::varchar, 1, CASE WHEN $3::boolean THEN now() END, CASE WHEN $3::boolean THEN $4::smallint END
+           WHERE EXISTS (SELECT 1 FROM endgame_progress WHERE "userId" = $1 AND "exerciseId" = $2)
+             OR (SELECT COUNT(*) FROM endgame_progress WHERE "userId" = $1) < $5
+           ON CONFLICT ("userId", "exerciseId") DO UPDATE SET
+             attempts = endgame_progress.attempts + 1,
+             "completedAt" = COALESCE(endgame_progress."completedAt", EXCLUDED."completedAt"),
+             "bestMoves" = CASE
+               WHEN NOT $3 THEN endgame_progress."bestMoves"
+               ELSE LEAST(COALESCE(endgame_progress."bestMoves", $4::smallint), $4::smallint)
+             END,
+             "updatedAt" = now()
+           RETURNING "exerciseId", attempts, "completedAt", "bestMoves"`,
+          [request.user!.id, exerciseId, success, moves, MAX_EXERCISES_PER_USER]
+        );
+      });
       if (!rows[0]) {
         throw new AppError("Too many endgame exercises recorded", "TOO_MANY_EXERCISES", 409);
       }

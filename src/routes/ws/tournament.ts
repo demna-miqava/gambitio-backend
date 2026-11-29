@@ -4,6 +4,7 @@ import { topics } from "../../realtime/hub.js";
 import { keepAuthenticated, limitedSync, onValidatedMessage, sendError, sendJson } from "../../realtime/socket.js";
 import { tournamentClientMessageSchema } from "../../schemas/wsSchemas.js";
 import { AppError } from "../../errors/AppError.js";
+import type { Tournament } from "../../models/Tournament.js";
 import { tournamentPresenceKey } from "../../services/tournamentService.js";
 import { tournamentRepository } from "../../repositories/tournamentRepository.js";
 
@@ -36,10 +37,19 @@ export async function tournamentWebSocketRoute(fastify: FastifyInstance) {
       });
 
       const tournamentId = Number(request.params.id);
-      const tournament =
-        Number.isInteger(tournamentId) && tournamentId > 0 && tournamentId <= 2_147_483_647
-          ? await tournamentRepository.find(fastify.pg, tournamentId).catch(() => null)
-          : null;
+      let tournament: Tournament | null = null;
+      if (Number.isInteger(tournamentId) && tournamentId > 0 && tournamentId <= 2_147_483_647) {
+        try {
+          tournament = await tournamentRepository.find(fastify.pg, tournamentId);
+        } catch (err) {
+          // Not "not found": the app stops reconnecting to a tournament
+          // that isn't there, and a player who stays away gets no games
+          request.log.error({ err }, "Failed to read a tournament for its lobby");
+          sendError(socket, "Couldn't open the tournament");
+          socket.close();
+          return;
+        }
+      }
       if (!tournament) {
         sendError(socket, "Tournament not found", "TOURNAMENT_NOT_FOUND");
         socket.close();

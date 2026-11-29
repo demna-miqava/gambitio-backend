@@ -92,6 +92,11 @@ describe("time odds", { skip }, () => {
 
     // The game ends without touching ratings or the rated-game counters
     const before = await ratings();
+    // A move each (Bob is White): before that a resignation aborts the game
+    gb.send({ type: "move", move: { from: "e2", to: "e4" } });
+    await ga.next("move", (m) => m.move.lan === "e2e4");
+    ga.send({ type: "move", move: { from: "e7", to: "e5" } });
+    await gb.next("move", (m) => m.move.lan === "e7e5");
     gb.send({ type: "resign" });
     const ended = await ga.next("game_ended");
     assert.equal(ended.winnerId, alice.id);
@@ -134,7 +139,14 @@ describe("time odds", { skip }, () => {
     assert.deepEqual([row.whiteTime, row.blackTime, row.rated, row.whiteTimeLeftMs], [null, null, true, 180_000]);
 
     const ga = await open(`/game/${created.data.gameId}`, alice.clerkId);
+    const gb = await open(`/game/${created.data.gameId}`, bob.clerkId);
     await ga.next("initial_game_state");
+    await gb.next("initial_game_state");
+    // A move each: before that a resignation aborts the game
+    ga.send({ type: "move", move: { from: "e2", to: "e4" } });
+    await gb.next("move", (m) => m.move.lan === "e2e4");
+    gb.send({ type: "move", move: { from: "e7", to: "e5" } });
+    await ga.next("move", (m) => m.move.lan === "e7e5");
     ga.send({ type: "resign" });
     const ended = await ga.next("game_ended");
     assert.ok(ended.ratingChanges);

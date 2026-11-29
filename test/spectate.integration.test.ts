@@ -60,6 +60,11 @@ describe("spectating", { skip: !integrationEnabled && "TEST_POSTGRES_URL / TEST_
 
     w.send(move("e2e4"));
     await b.next("move", (m) => m.move.lan === "e2e4");
+    // A draw can be offered once both have moved
+    b.send(move("e7e5"));
+    await w.next("move", (m) => m.move.lan === "e7e5");
+    w.send(move("g1f3"));
+    await b.next("move", (m) => m.move.lan === "g1f3");
     // A draw offer is between the players
     w.send({ type: "draw_offer" });
     await b.next("draw_offer");
@@ -68,7 +73,7 @@ describe("spectating", { skip: !integrationEnabled && "TEST_POSTGRES_URL / TEST_
     const s = await open(`/game/${game.id}`, watcher.clerkId);
     const initial = await s.next("initial_game_state");
     assert.equal(initial.data.pgn.includes("e4"), true);
-    assert.equal(initial.data.numMoves, 1);
+    assert.equal(initial.data.numMoves, 3);
     assert.equal(initial.data.status, "in_progress");
     assert.equal(initial.data.whitePlayer.id, white.id);
     assert.equal(initial.data.drawOfferedBy, null);
@@ -79,7 +84,7 @@ describe("spectating", { skip: !integrationEnabled && "TEST_POSTGRES_URL / TEST_
 
     // Every kind of action is refused
     for (const message of [
-      move("e7e5"),
+      move("b8c6"),
       { type: "resign" },
       { type: "abort" },
       { type: "draw_offer" },
@@ -94,11 +99,11 @@ describe("spectating", { skip: !integrationEnabled && "TEST_POSTGRES_URL / TEST_
       `SELECT "numMoves", status, "drawOfferedBy" FROM games WHERE id = $1`,
       [game.id]
     );
-    assert.deepEqual(rows[0], { numMoves: 1, status: "in_progress", drawOfferedBy: white.id });
+    assert.deepEqual(rows[0], { numMoves: 3, status: "in_progress", drawOfferedBy: white.id });
 
     // Moves and the result reach the spectator
-    b.send(move("e7e5"));
-    const seen = await s.next("move", (m) => m.move.lan === "e7e5");
+    b.send(move("b8c6"));
+    const seen = await s.next("move", (m) => m.move.lan === "b8c6");
     assert.equal(seen.userId, black.id);
     assert.equal(typeof seen.whiteTimeLeft, "number");
 

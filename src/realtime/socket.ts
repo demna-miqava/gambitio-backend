@@ -54,9 +54,10 @@ export const MAX_PENDING_MESSAGES = 40;
  * Every socket a user holds on this instance also draws from one shared
  * bucket, so opening more sockets (up to MAX_SOCKETS_PER_USER) doesn't
  * multiply what one account may send. Kept in memory per instance: a game's
- * sockets all go to one instance (by game id) and a user's other sockets go
- * by IP, so one person's sockets are normally all on the same instance; one
- * spread over several instances gets this allowance on each.
+ * sockets all go to one instance (by game id; a tournament lobby's and a
+ * study room's likewise) and a user's other sockets go by IP, so one
+ * person's sockets are normally on one or two instances; one spread over
+ * several instances gets this allowance on each.
  *
  * Sized so a real player never meets it: a bullet game with premoves, a
  * study room and the notifications socket together can't send more than
@@ -79,6 +80,61 @@ const USER_GAME_RESERVE = 20;
  */
 const SYNC_BUCKET_SIZE = 5;
 const SYNC_REFILL_PER_SECOND = 0.5;
+
+/**
+ * What one socket may send at all, counted on each frame as it arrives,
+ * before it is parsed (session refreshes included): parsing is the cost a
+ * flood of 16 kB frames is after. Far above anything the app sends, so the
+ * limits above stay the ones a real client meets (and is told about with
+ * RATE_LIMITED): its fastest stream is one small "goto" per key repeat while
+ * an arrow key is held in a study room (some 30 a second, 40 bytes each),
+ * and its largest frames (a session token, a 1,000 character comment, 40
+ * arrows) are a few kB, sent seconds or minutes apart. A frame over either
+ * allowance is dropped unread and unanswered.
+ */
+const RAW_FRAME_BURST = 200;
+const RAW_FRAMES_PER_SECOND = 100;
+const RAW_BYTE_BURST = 128 * 1024;
+const RAW_BYTES_PER_SECOND = 32 * 1024;
+/**
+ * Frames dropped that way within RAW_VIOLATION_WINDOW_MS before the socket
+ * is closed (RAW_FLOOD_CLOSE_CODE). A client is never closed for a burst it
+ * could make by accident (everything typed while offline sent at once on
+ * reconnecting): only one that keeps sending after hundreds were dropped.
+ */
+export const RAW_VIOLATIONS_TO_CLOSE = 500;
+const RAW_VIOLATION_WINDOW_MS = 10_000;
+/** 1008, "policy violation": the client may reconnect */
+export const RAW_FLOOD_CLOSE_CODE = 1008;
+
+interface RawAllowance {
+  frames: number;
+  bytes: number;
+  lastRefill: number;
+  violations: number;
+  windowStart: number;
+}
+
+function takeRawAllowance(allowance: RawAllowance, bytes: number, now: number): boolean {
+  const elapsed = Math.max(0, now - allowance.lastRefill) / 1000;
+  allowance.frames = Math.min(RAW_FRAME_BURST, allowance.frames + elapsed * RAW_FRAMES_PER_SECOND);
+  allowance.bytes = Math.min(RAW_BYTE_BURST, allowance.bytes + elapsed * RAW_BYTES_PER_SECOND);
+  allowance.lastRefill = now;
+  if (allowance.frames < 1 || allowance.bytes < bytes) return false;
+  allowance.frames -= 1;
+  allowance.bytes -= bytes;
+  return true;
+}
+
+/** Counts a dropped frame; true once the socket has earned being closed. */
+function isFlooding(allowance: RawAllowance, now: number): boolean {
+  if (now - allowance.windowStart >= RAW_VIOLATION_WINDOW_MS || now < allowance.windowStart) {
+    allowance.windowStart = now;
+    allowance.violations = 0;
+  }
+  allowance.violations += 1;
+  return allowance.violations >= RAW_VIOLATIONS_TO_CLOSE;
+}
 
 interface UserBucket {
   tokens: number;
@@ -139,8 +195,22 @@ function channelOf(socket: WebSocket): SocketChannel {
     const created: SocketChannel = {};
     channel = created;
     channels.set(socket, created);
+    const opened = Date.now();
+    const allowance: RawAllowance = {
+      frames: RAW_FRAME_BURST,
+      bytes: RAW_BYTE_BURST,
+      lastRefill: opened,
+      violations: 0,
+      windowStart: opened,
+    };
     socket.on("message", (raw: Buffer) => {
+      // Closing (by us: the peer may send on until it answers) or closed
+      if (socket.readyState !== socket.OPEN) return;
       const receivedAt = Date.now();
+      if (!takeRawAllowance(allowance, raw.length, receivedAt)) {
+        if (isFlooding(allowance, receivedAt)) socket.close(RAW_FLOOD_CLOSE_CODE, "Too many messages");
+        return;
+      }
       let json: unknown;
       try {
         json = JSON.parse(raw.toString());
@@ -228,7 +298,8 @@ function droppedRequest(json: unknown): { type: string } | undefined {
  * schema, rate-limits (a token bucket per socket, plus the user's shared
  * bucket: see USER_BUCKET_SIZE), and turns thrown errors into error
  * messages. AppError messages are shown to the client; others are logged and
- * reported as a generic failure.
+ * reported as a generic failure. Messages still waiting when the socket
+ * closes are dropped, except a live game's (`reserved`).
  */
 export function onValidatedMessage<S extends z.ZodType>(
   socket: WebSocket,
@@ -254,13 +325,15 @@ export function onValidatedMessage<S extends z.ZodType>(
 
   channel.onMessage = (json, now) => {
     // Session refreshes are handled by keepAuthenticated (which limits them
-    // itself), and don't use up the allowance of the messages that act
+    // itself, within the raw allowance every frame comes out of), and don't
+    // use up the allowance of the messages that act
     if (isAuthMessage(json)) return;
     tokens = Math.min(BUCKET_SIZE, tokens + ((now - lastRefill) / 1000) * REFILL_PER_SECOND);
     lastRefill = now;
 
-    // Parsed first (cheap: payloads are capped) so the client learns which
-    // message was dropped, e.g. a resign it should send again
+    // Parsed first (cheap: payloads are capped, and so is how many arrive:
+    // see RAW_FRAME_BURST) so the client learns which message was dropped,
+    // e.g. a resign it should send again
     const allowed =
       tokens >= 1 &&
       pending < MAX_PENDING_MESSAGES &&
@@ -284,6 +357,9 @@ export function onValidatedMessage<S extends z.ZodType>(
     pending += 1;
     queue = queue.then(async () => {
       try {
+        // Nobody is left to answer. A live game's messages still count: a
+        // move that arrived just before the connection dropped was played
+        if (!reserved && socket.readyState !== socket.OPEN) return;
         await handler(parsed.data, { receivedAt: now });
       } catch (error) {
         if (error instanceof AppError) {

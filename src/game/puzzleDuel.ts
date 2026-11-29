@@ -33,6 +33,8 @@ export type DuelMoveOutcome =
   /** A legal move that isn't the solution */
   | { kind: "wrong"; move: string };
 
+const UCI = /^[a-h][1-8][a-h][1-8][qrbn]?$/;
+
 /** Plays a UCI move; null if it's illegal. */
 function play(chess: Chess, uci: string) {
   try {
@@ -50,8 +52,8 @@ function play(chess: Chess, uci: string) {
  * Judges the player's next move in a puzzle. `fen` and `solution` are the
  * puzzle as stored (the solver moves first: their moves are at even
  * indices), `progress` the player's own moves so far (all right). Null for
- * an illegal move or a puzzle that's already over, which the caller
- * refuses without a strike. As in rated puzzles, any mate counts, and a
+ * an illegal move, text that isn't a UCI move or a puzzle that's already
+ * over, which the caller refuses without a strike. As in rated puzzles, any mate counts, and a
  * promotion on the right squares counts as the solution's promotion.
  */
 export function judgeDuelMove(
@@ -60,6 +62,7 @@ export function judgeDuelMove(
   progress: readonly string[],
   sent: string
 ): DuelMoveOutcome | null {
+  if (!UCI.test(sent)) return null;
   const chess = new Chess(fen);
   // Replay what has been played so far: the player's moves and the replies
   for (let i = 0; i < progress.length; i++) {

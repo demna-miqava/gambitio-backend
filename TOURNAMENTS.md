@@ -393,8 +393,12 @@ Differences from the design above, and details it left open:
   deletion ran. Either the join commits first and that sweep finds it, or
   it is refused.
 - **Creation limit**: one open tournament per creator (the unique index) and
-  `TOURNAMENTS_PER_DAY` (10) a day, counted in Redis when the insert has
-  succeeded; over it the answer is 429 `TOURNAMENT_RATE_LIMITED`.
+  `TOURNAMENTS_PER_DAY` (10) a day, counted in Redis before the insert (so
+  no transaction waits on Redis; a second open tournament is refused before
+  it is counted, and one whose insert fails, as when two are created at once,
+  is given back); over it the answer is 429 `TOURNAMENT_RATE_LIMITED`.
+- **A tournament that starts late keeps its length**: `startsAt` and `endsAt`
+  both move to the moment it really started.
 - **A first move sent after its deadline** ends the game the way the deadline
   timer would (the late player loses and is paused); it is never aborted.
 - **The startup read of the open tournaments is tried again** by the tick

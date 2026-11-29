@@ -5,8 +5,8 @@ import { getRatingsBySkill } from "../utils/ratingHelpers.js";
 import { AppError } from "../errors/AppError.js";
 import { isUniqueViolation, type TxClient } from "../db.js";
 import { gameRepository } from "../repositories/gameRepository.js";
-import { bothPlayersMoved } from "./gameService.js";
-import { inActiveTimedMatch } from "./seriesService.js";
+import { bothPlayersMoved, dropChallengesSql } from "./gameService.js";
+import { inActiveTimedMatch, seriesRepository } from "./seriesService.js";
 
 /**
  * `batchSize`: games rewritten per statement when an account is deleted,
@@ -124,19 +124,23 @@ export class UserService {
         });
       }
 
-      const deletedRooms = await this.fastify.pg.transact((tx) => this.removePersonalData(tx, user.id));
+      await this.leaveOthers(user.id);
+
+      const removed = await this.fastify.pg.transact((tx) => this.removePersonalData(tx, user.id));
       // Members still in the deleted rooms stop listening
-      for (const roomId of deletedRooms) await this.fastify.study.closeRoomSockets(roomId);
+      for (const roomId of removed.rooms) await this.fastify.study.closeRoomSockets(roomId);
+      await this.announceSeries(removed.series);
 
       await this.anonymizeGames(user.id, "white");
       await this.anonymizeGames(user.id, "black");
 
-      const lateRooms = await this.fastify.pg.transact(async (tx) => {
-        const rooms = await this.removePersonalData(tx, user.id);
+      const late = await this.fastify.pg.transact(async (tx) => {
+        const removedLate = await this.removePersonalData(tx, user.id);
         await tx.query(`UPDATE users SET "clerkId" = NULL WHERE id = $1`, [user.id]);
-        return rooms;
+        return removedLate;
       });
-      for (const roomId of lateRooms) await this.fastify.study.closeRoomSockets(roomId);
+      for (const roomId of late.rooms) await this.fastify.study.closeRoomSockets(roomId);
+      await this.announceSeries(late.series);
 
       // Tournaments they joined or set up while all of that ran. From here
       // on none lets them in (the account is gone: see
@@ -155,18 +159,64 @@ export class UserService {
   }
 
   /**
+   * What other people have open with a user being deleted and would
+   * otherwise only find gone on their next reload: the study rooms of others
+   * they are in (the members are told they left) and waiting duel invites
+   * (the other side's list drops them). Through the services that announce
+   * these; removePersonalData removes whatever is left, or comes after.
+   * Never throws: none of it may keep the account from being deleted.
+   */
+  private async leaveOthers(userId: number): Promise<void> {
+    try {
+      const { rows: rooms } = await this.fastify.pg.query<{ roomId: number }>(
+        `SELECT m."roomId" FROM study_room_members m JOIN study_rooms r ON r.id = m."roomId"
+         WHERE m."userId" = $1 AND r."ownerId" <> $1`,
+        [userId]
+      );
+      for (const { roomId } of rooms) {
+        await this.fastify.study
+          .removeMember(roomId, userId, userId)
+          .catch((err) => this.fastify.log.warn({ err, roomId, userId }, "Leaving a study room before deletion failed"));
+      }
+      const { incoming, outgoing } = await this.fastify.puzzleDuels.invites(userId);
+      const closing = [
+        ...outgoing.map((invite) => this.fastify.puzzleDuels.cancel(userId, invite.id)),
+        ...incoming.map((invite) => this.fastify.puzzleDuels.decline(userId, invite.id)),
+      ];
+      // Answered or expired meanwhile: nothing left to close
+      await Promise.allSettled(closing);
+    } catch (err) {
+      this.fastify.log.warn({ err, userId }, "Leaving rooms and invites before deletion failed");
+    }
+  }
+
+  /** Tells both players of series that deleting an account ended. Never throws. */
+  private async announceSeries(seriesIds: number[]): Promise<void> {
+    for (const seriesId of seriesIds) {
+      try {
+        const summary = await seriesRepository.summary(this.fastify.pg, seriesId);
+        if (summary) await this.fastify.series.publishUpdate(summary);
+      } catch (err) {
+        this.fastify.log.warn({ err, seriesId }, "Announcing a series ended by deletion failed");
+      }
+    }
+  }
+
+  /**
    * Removes everything personal of a user being deleted and renames the
    * profile, inside the caller's transaction; the Clerk id stays. Throws
    * IN_GAME if a game started since the caller resigned theirs. Safe to run
-   * again (deleteAccount runs it twice). Returns the study rooms it deleted.
+   * again (deleteAccount runs it twice). Returns the study rooms it deleted
+   * and the series it ended.
    */
-  private async removePersonalData(tx: TxClient, userId: number): Promise<number[]> {
+  private async removePersonalData(tx: TxClient, userId: number): Promise<{ rooms: number[]; series: number[] }> {
     // Their unfinished series go to the opponent. Before the user lock:
     // series rows are always locked before players' rows
-    await tx.query(
+    const { rows: series } = await tx.query<{ id: number }>(
       `UPDATE series SET status = 'finished', "endReason" = 'resignation', "endedAt" = now(),
          "winnerId" = CASE WHEN "playerOneId" = $1 THEN "playerTwoId" ELSE "playerOneId" END
-       WHERE status = 'active' AND ("playerOneId" = $1 OR "playerTwoId" = $1)`,
+       WHERE status = 'active' AND ("playerOneId" = $1 OR "playerTwoId" = $1)
+       RETURNING id`,
       [userId]
     );
     const id = [userId];
@@ -182,8 +232,8 @@ export class UserService {
       throw new AppError("A game started while deleting; try again", "IN_GAME", 409);
     }
     // After the user lock: accepting a challenge locks the players, then
-    // takes the challenge row
-    await tx.query(`DELETE FROM challenges WHERE "challengerId" = $1 OR "challengedId" = $1`, id);
+    // takes the challenge row. In id order, as every path that drops several
+    await tx.query(`WITH ${dropChallengesSql("$1::int[]")} SELECT 1 FROM dropped`, [[userId]]);
     // Sending and accepting friend requests wait for the user lock (see
     // lockPair in FriendRepository): after the last run, which also clears
     // the Clerk id, they find the account gone, so none lands after it
@@ -239,7 +289,7 @@ export class UserService {
       `UPDATE users SET email = NULL, "avatarUrl" = NULL, username = 'deleted-' || id WHERE id = $1`,
       id
     );
-    return rooms.map((r) => r.id);
+    return { rooms: rooms.map((r) => r.id), series: series.map((s) => s.id) };
   }
 
   /**
