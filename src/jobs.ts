@@ -31,7 +31,7 @@ const CHAT_SWEEP_MS = 60 * 60_000;
 const DUEL_SWEEP_MS = 10_000;
 /**
  * How often the passes with a long period (series, chat) look whether they
- * are due. The container sleeps after 15 minutes without a request
+ * are due. The container sleeps after 5 minutes without a request
  * (sleepAfter in worker/index.ts), so on a quiet day no process lives long
  * enough for a timer of half an hour or an hour to fire: these run once
  * soon after the start instead, and then whenever their period has passed.

@@ -1,5 +1,6 @@
 import { Container, getContainer } from "@cloudflare/containers";
 import { backendHeaders } from "./clientRtt.js";
+import { isOutdatedClient } from "./clientVersion.js";
 import { describeSharedGame, parseSharedGame, shareTokenFromPath, withShareMeta } from "./shareMeta.js";
 
 /*
@@ -38,14 +39,19 @@ interface Env {
  * The backend container (the Dockerfile next to wrangler.jsonc).
  *
  * Open WebSockets count as activity, so it stays up while anyone has the site
- * open and goes to sleep 15 minutes after the last person leaves; the next
+ * open and goes to sleep 5 minutes after the last person leaves; the next
  * request starts it again in a few seconds. A game whose players both left
  * is settled when it wakes: startup arms a deadline timer for every game in
  * progress, from the stored timestamps.
+ *
+ * The container is billed for the time it is awake, which is why this is
+ * short, and why a tab left hidden closes its notifications socket (the
+ * frontend's NOTIFICATIONS_HIDDEN_CLOSE_MS): one forgotten tab would
+ * otherwise keep it up around the clock.
  */
 export class Backend extends Container<Env> {
   defaultPort = 8080;
-  sleepAfter = "15m";
+  sleepAfter = "5m";
 
   constructor(ctx: DurableObjectState<{}>, env: Env) {
     super(ctx, env);
@@ -297,6 +303,11 @@ const MAX_INSTANCES = 4;
 
 export default {
   async fetch(request: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
+    // Before anything that reaches a backend object: an old tab's retries
+    // must not keep the container awake (clientVersion.ts)
+    if (isOutdatedClient(request.url)) {
+      return new Response("This tab runs an old version of Gambitio. Reload it.", { status: 426 });
+    }
     const instances = Math.min(MAX_INSTANCES, Math.max(1, Math.floor(Number(env.BACKEND_INSTANCES ?? "1")) || 1));
     const generation = generationOf(env.BACKEND_GENERATION);
     ctx.waitUntil(retirePrevious(env, generation));

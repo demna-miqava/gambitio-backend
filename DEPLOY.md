@@ -144,9 +144,17 @@ builds the container image and deploys the Worker.
   instance. Instances tell each other they're alive on the Redis channel
   every 25 seconds; one that hears nobody else stops sending socket
   messages through Redis, and a new one announces itself as it starts.
-- An idle instance sends no queries (Neon can suspend). Containers sleep 15
+- An idle instance sends no queries (Neon can suspend). Containers sleep 5
   minutes after the last connection closes and start again on the next
-  request (a few seconds).
+  request (a few seconds). They are billed while awake, so the frontend
+  closes the notifications socket of a tab hidden for 5 minutes
+  (`NOTIFICATIONS_HIDDEN_CLOSE_MS`); that player then counts as offline until
+  they come back to the tab.
+- A tab opened before a release keeps running the old frontend until it is
+  reloaded. When a release changes how the notifications socket behaves, raise
+  `NOTIFICATIONS_CLIENT_VERSION` (frontend, `constants/websocket.ts`) and
+  `MIN_NOTIFICATIONS_CLIENT` (`worker/clientVersion.ts`) together: the Worker
+  then refuses old tabs' notifications sockets without waking the container.
 
 ## Known limits
 

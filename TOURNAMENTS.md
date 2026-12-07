@@ -237,7 +237,7 @@ For a game with a `tournamentId`:
 
 ### The container sleeps
 
-`Backend.sleepAfter` is 15 minutes and only open sockets keep it awake.
+`Backend.sleepAfter` is 5 minutes and only open sockets keep it awake.
 
 - During a tournament players hold sockets, so the timers fire.
 - A tournament whose start time passes with nobody connected starts (or is
