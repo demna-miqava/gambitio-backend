@@ -103,6 +103,23 @@ test("the game is written into the real index.html's head", async () => {
   assert.ok(out.includes('<script src="/theme-init.js"></script>'));
   assert.ok(out.includes('<div id="root"></div>'));
   assert.ok(out.indexOf("og:title") < out.indexOf("</head>"));
+  // The home page's own preview and canonical address are gone: an unfurler
+  // takes the first og:title it finds, and a share page isn't the home page
+  for (const tag of ["og:title", "og:description", "og:url", "og:image", "og:type", "og:site_name", "twitter:card"]) {
+    assert.equal(out.split(`"${tag}"`).length - 1, 1, tag);
+  }
+  assert.ok(!out.includes('rel="canonical"'));
+  assert.ok(!out.includes("Play chess online with friends"));
+});
+
+test("a share page never names the home page as its canonical address", () => {
+  const html =
+    '<html><head><title>Gambitio</title>\n    <link rel="canonical" href="https://x/" />\n    <meta property="og:title" content="Gambitio" />\n  </head><body></body></html>';
+  const out = withShareMeta(html, { url: "https://x/share/abc", image: "https://x/logo.png", meta: null });
+  assert.ok(!out.includes("canonical"));
+  // Without a game the site's own preview stays
+  assert.ok(out.includes('<meta property="og:title" content="Gambitio" />'));
+  assert.ok(out.includes('<meta name="robots" content="noindex" />'));
 });
 
 test("a share page without a game is still kept out of search results", async () => {

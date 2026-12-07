@@ -131,6 +131,9 @@ const escapeHtml = (value: string) =>
  * index.html with a share page's <head>: always "noindex" (a shared game is
  * for the people it was sent to, not for search results), and the game's
  * title, description and Open Graph / Twitter tags when there is a game.
+ * Those take the place of the home page's own in index.html (an unfurler
+ * reads the first og:title it finds); the canonical link there, which names
+ * the home page, always goes.
  * `url` is the page's own address and `image` an absolute image URL.
  * Everything from the game is escaped: usernames are players' text.
  */
@@ -139,14 +142,15 @@ export function withShareMeta(
   page: { url: string; image: string; meta: ShareMeta | null }
 ): string {
   const tags = ['<meta name="robots" content="noindex" />'];
-  let out = html;
+  let out = html.replace(/<link\s+rel="canonical"[^>]*>\s*/gi, "");
   if (page.meta) {
     const title = escapeHtml(page.meta.title);
     const description = escapeHtml(page.meta.description);
     // A function, so "$&" and the like in a username are text, not a pattern
     out = out
       .replace(/<title>[^<]*<\/title>/i, () => `<title>${title} · Gambitio</title>`)
-      .replace(/<meta\s+name="description"[^>]*>\s*/i, "");
+      .replace(/<meta\s+name="description"[^>]*>\s*/i, "")
+      .replace(/<meta\s+(?:property|name)="(?:og|twitter):[^"]*"[^>]*>\s*/gi, "");
     tags.push(
       `<meta name="description" content="${description}" />`,
       '<meta property="og:type" content="website" />',
