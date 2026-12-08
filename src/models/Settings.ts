@@ -12,6 +12,13 @@ export const COLOR_PALETTES = [
 ] as const;
 export type ColorPalette = (typeof COLOR_PALETTES)[number];
 
+/** Same values as the CHECK in migrations/054_board_ux_settings.sql */
+export const PIECE_SETS = ["merida", "cburnett", "alpha", "neo"] as const;
+export type PieceSet = (typeof PIECE_SETS)[number];
+
+export const BOARD_THEMES = ["wood", "slate", "forest", "ocean", "sand"] as const;
+export type BoardTheme = (typeof BOARD_THEMES)[number];
+
 /** Same values as the messages_allowed_from enum (migration 001) */
 export const ALLOWED_FROM = ["everyone", "only_friends", "nobody"] as const;
 export type AllowedFrom = (typeof ALLOWED_FROM)[number];
@@ -38,6 +45,10 @@ export interface Settings {
   /** During a live game, show only the board, the clocks and the game actions */
   focusModeEnabled: boolean;
   colorPalette: ColorPalette;
+  pieceSet: PieceSet;
+  boardTheme: BoardTheme;
+  blindfoldModeEnabled: boolean;
+  keyboardMoveInputEnabled: boolean;
 }
 
 export type UpdateSettingsRequest = {

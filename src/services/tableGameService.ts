@@ -26,6 +26,8 @@ export interface SaveTableGameInput extends TableGameClaim {
   opponent: { kind: "guest"; name: string } | { kind: "friend"; userId: number };
   /** The browser's id for the game: saving it again returns the stored one (migration 041) */
   clientId?: string | undefined;
+  /** Remaining clock in ms after each ply (optional; stored when length matches numMoves) */
+  moveClocksMs?: number[] | undefined;
 }
 
 /** A friend's table game waiting for them to confirm, as their inbox shows it */
@@ -174,6 +176,8 @@ export class TableGameService {
         result,
         endReason: reason,
         winnerId: recorderWon ? userId : null,
+        moveClocksMs:
+          input.moveClocksMs && input.moveClocksMs.length === replayed.numMoves ? input.moveClocksMs : null,
       });
       if (clientId !== undefined) await gameRepository.recordTableGameClientId(tx, userId, clientId, game.id);
 

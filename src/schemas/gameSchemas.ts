@@ -1,4 +1,5 @@
 import { MAX_TABLE_GAME_PGN_LENGTH, TABLE_END_REASONS, TABLE_GAME_CLIENT_ID } from "../game/tableGame.js";
+import { MAX_CLOCK_MS } from "../game/clock.js";
 import { TIME_LIMITS } from "../models/common.js";
 import { z } from "zod";
 import { MAX_BOT_GAME_PGN_LENGTH } from "../game/botGame.js";
@@ -48,5 +49,7 @@ export const saveTableGameSchema = z
     // The browser's own id for the game (migration 041): the same game sent
     // again returns the one stored the first time
     clientId: z.string().regex(TABLE_GAME_CLIENT_ID).optional(),
+    // Optional per-move remaining clock in ms for each ply's mover (migration 052)
+    moveClocksMs: z.array(z.number().int().min(0).max(MAX_CLOCK_MS)).max(1000).optional(),
   })
   .strict();

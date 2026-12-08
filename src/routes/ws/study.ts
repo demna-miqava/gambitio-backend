@@ -4,7 +4,11 @@ import { topics } from "../../realtime/hub.js";
 import { keepAuthenticated, limitedSync, onValidatedMessage, sendError, sendJson } from "../../realtime/socket.js";
 import { studyClientMessageSchema } from "../../schemas/wsSchemas.js";
 import { AppError } from "../../errors/AppError.js";
-import { studyPresenceKey } from "../../services/studyService.js";
+import {
+  STUDY_FAIR_PLAY_CLOSE_CODE,
+  STUDY_FAIR_PLAY_REASON,
+  studyPresenceKey,
+} from "../../services/studyService.js";
 
 /**
  * A study room's live channel. On connect the member gets the whole room
@@ -46,13 +50,19 @@ export async function studyWebSocketRoute(fastify: FastifyInstance) {
       // trickle (see limitedSync)
       const syncState = limitedSync(socket, request.log, sendState);
 
-      // Also keeps out the players of a linked game while it is being
-      // played (StudyService.isMember): the room doesn't exist for them
+      // Also keeps out the players of a linked game while it is being played
+      // (404 STUDY_NOT_FOUND) and any member currently playing a live game
+      // (403 IN_GAME)
       try {
-        await study.assertMember(roomId, user.id);
+        await study.assertCanAccessRoom(roomId, user.id);
       } catch (error) {
-        sendError(socket, error instanceof AppError ? error.message : "Couldn't open the room", "STUDY_NOT_FOUND");
-        socket.close();
+        const code = error instanceof AppError ? error.code : "STUDY_NOT_FOUND";
+        sendError(socket, error instanceof AppError ? error.message : "Couldn't open the room", code);
+        if (code === "IN_GAME") {
+          socket.close(STUDY_FAIR_PLAY_CLOSE_CODE, STUDY_FAIR_PLAY_REASON);
+        } else {
+          socket.close();
+        }
         return;
       }
 
@@ -66,7 +76,7 @@ export async function studyWebSocketRoute(fastify: FastifyInstance) {
 
       await hub.attach(socket, {
         userId: user.id,
-        topics: [topics.study(roomId), topics.studyUser(roomId, user.id)],
+        topics: [topics.study(roomId), topics.studyUser(roomId, user.id), topics.studyAllForUser(user.id)],
         onDetach: () => study.publishPresence(roomId),
       });
       await hub.addMembership(socket, studyPresenceKey(roomId)).catch((err) => {
@@ -77,8 +87,13 @@ export async function studyWebSocketRoute(fastify: FastifyInstance) {
         await sendState();
         await study.publishPresence(roomId);
       } catch (error) {
-        sendError(socket, error instanceof AppError ? error.message : "Couldn't open the room");
-        socket.close();
+        const code = error instanceof AppError ? error.code : undefined;
+        sendError(socket, error instanceof AppError ? error.message : "Couldn't open the room", code);
+        if (code === "IN_GAME") {
+          socket.close(STUDY_FAIR_PLAY_CLOSE_CODE, STUDY_FAIR_PLAY_REASON);
+        } else {
+          socket.close();
+        }
       }
     }
   );

@@ -17,11 +17,24 @@ import { withinLimit } from "../utils/rateLimit.js";
 import { loadGame } from "../game/engine.js";
 import { CHAT_MAX_LENGTH, CHAT_OPEN_AFTER_END_MS, cleanChatText } from "../game/chatText.js";
 import { notBlockedSql } from "../repositories/blockRepository.js";
+import { gameRepository } from "../repositories/gameRepository.js";
 
 /** Rooms one player may own. */
 export const MAX_ROOMS_PER_OWNER = 30;
 /** People in one room, the owner included. */
 export const MAX_ROOM_MEMBERS = 20;
+
+/** WebSocket close code when a member starts a live game while in a study room. */
+export const STUDY_FAIR_PLAY_CLOSE_CODE = 4005;
+export const STUDY_FAIR_PLAY_REASON = "Game in progress";
+
+/** True (in SQL) when `user` has any live game in progress (uses partial live-game indexes). */
+const hasActiveLiveGameSql = (user: string) =>
+  `EXISTS (SELECT 1 FROM games ag WHERE ag.status = 'in_progress'
+     AND (ag."whiteId" = ${user}::int OR ag."blackId" = ${user}::int))`;
+
+const studyBlockedInGame = () =>
+  new AppError("Study rooms aren't available while you have a game in progress", "IN_GAME", 403);
 
 /** Room chat (rooms linked to a game): messages one member may write in one room */
 export const STUDY_CHAT_MAX_PER_MEMBER = 200;
@@ -175,6 +188,46 @@ export class StudyService {
     if (!(await this.isMember(this.fastify.pg, roomId, userId))) throw roomNotFound();
   }
 
+  /**
+   * Fair play: verifies membership (hiding rooms linked to the user's own live
+   * game as 404) and then refuses access while the user is playing any live
+   * game. One index-only query, taking no locks.
+   */
+  async assertCanAccessRoom(roomId: number, userId: number, db: Queryable = this.fastify.pg): Promise<void> {
+    const { rows } = await db.query<{ member: boolean; inGame: boolean }>(
+      `SELECT ${memberSql("r", "$2")} AS member, ${hasActiveLiveGameSql("$2")} AS "inGame"
+       FROM study_rooms r WHERE r.id = $1`,
+      [roomId, userId]
+    );
+    const row = rows[0];
+    if (!row || !row.member) throw roomNotFound();
+    if (row.inGame) throw studyBlockedInGame();
+  }
+
+  /** Fair play: refuses study creation/actions while playing any live game. */
+  async assertNoActiveGame(userId: number, db: Queryable = this.fastify.pg): Promise<void> {
+    if ((await gameRepository.findActiveGameIdForUser(db, userId)) !== null) {
+      throw studyBlockedInGame();
+    }
+  }
+
+  /**
+   * Closes every study room socket open for `userId` when a live game starts
+   * (on this instance and across Redis). Never throws.
+   */
+  async closeUserStudySockets(userId: number): Promise<void> {
+    const topic = topics.studyAllForUser(userId);
+    await this.hub
+      .publish(topic, {
+        type: "error",
+        data: { message: "Study rooms aren't available while you have a game in progress", code: "IN_GAME" },
+      })
+      .catch((err) => this.fastify.log.error({ err, userId }, "Failed to notify study sockets of active game"));
+    await this.hub
+      .closeTopicSockets(topic, STUDY_FAIR_PLAY_CLOSE_CODE, STUDY_FAIR_PLAY_REASON)
+      .catch((err) => this.fastify.log.error({ err, userId }, "Failed to close study sockets on game start"));
+  }
+
   async members(roomId: number): Promise<StudyMember[]> {
     const { rows } = await this.fastify.pg.query<StudyMember>(
       `SELECT u.id, u.username, u."avatarUrl" FROM study_room_members m
@@ -243,6 +296,7 @@ export class StudyService {
         }
         state = syncGameLine(state, loadGame(game.pgn).history(), false).state;
       }
+      await this.assertNoActiveGame(ownerId, tx);
       const { rows: count } = await tx.query<{ n: string }>(
         `SELECT COUNT(*) AS n FROM study_rooms WHERE "ownerId" = $1`,
         [ownerId]
@@ -266,9 +320,9 @@ export class StudyService {
     });
   }
 
-  /** Room, analysis and members, for a member. */
+  /** Room, analysis and members, for a member (blocked during any live game). */
   async get(roomId: number, userId: number) {
-    await this.assertMember(roomId, userId);
+    await this.assertCanAccessRoom(roomId, userId);
     const { rows } = await this.fastify.pg.query<StudyRoomMeta & { state: StudyState; cursor: string }>(
       `SELECT ${META}, state, cursor FROM study_rooms WHERE id = $1`,
       [roomId]
@@ -287,6 +341,7 @@ export class StudyService {
   }
 
   async rename(roomId: number, userId: number, name: string): Promise<StudyRoomMeta> {
+    await this.assertCanAccessRoom(roomId, userId);
     const { rows } = await this.fastify.pg.query<StudyRoomMeta>(
       `UPDATE study_rooms SET name = $3, "updatedAt" = now()
        WHERE id = $1 AND "ownerId" = $2
@@ -327,6 +382,7 @@ export class StudyService {
       // Before anything about the invitee: someone who isn't in the room
       // learns nothing from the answer, not even whether that account exists
       if (!(await this.isMember(tx, roomId, inviter.id))) throw roomNotFound();
+      await this.assertNoActiveGame(inviter.id, tx);
       // Waits for an account deletion of the invitee (which locks their row
       // first), so a deleted account isn't added back; same order it takes.
       // FOR SHARE, as for a friend request: a block involving the invitee
@@ -447,6 +503,8 @@ export class StudyService {
    * it back. Both bump the version, so clients see one sequence of changes.
    */
   async apply(roomId: number, userId: number, op: StudyOp): Promise<void> {
+    // Fair play: members playing any live game cannot inspect or mutate rooms
+    await this.assertCanAccessRoom(roomId, userId);
     // Only ops that end up rewriting the document count against
     // STUDY_WRITE_LIMIT; moving the cursor isn't counted in Redis at all
     let outcome: { change: StudyChange; version: number } | null;
@@ -687,6 +745,7 @@ export class StudyService {
        SELECT r.id, $2::int, $3
        FROM study_rooms r JOIN games g ON g.id = r."gameId"
        WHERE r.id = $1 AND ${memberSql("r", "$2")}
+         AND NOT ${hasActiveLiveGameSql("$2")}
          AND $2::int NOT IN (g."whiteId", g."blackId")
          AND ${chatSetting("$2")} <> 'nobody'
          AND (g.status = 'in_progress' OR g."endedAt" > now() - ($4::int * interval '1 millisecond'))
@@ -737,12 +796,14 @@ export class StudyService {
   private async chatRefusal(roomId: number, userId: number): Promise<AppError> {
     const { rows } = await this.fastify.pg.query<{
       member: boolean;
+      inGame: boolean;
       linked: boolean;
       player: boolean;
       open: boolean;
       off: boolean;
     }>(
-      `SELECT ${memberSql("r", "$2")} AS member, g.id IS NOT NULL AS linked,
+      `SELECT ${memberSql("r", "$2")} AS member, ${hasActiveLiveGameSql("$2")} AS "inGame",
+         g.id IS NOT NULL AS linked,
          COALESCE($2::int IN (g."whiteId", g."blackId"), false) AS player,
          COALESCE(g.status = 'in_progress' OR g."endedAt" > now() - ($3::int * interval '1 millisecond'), false) AS open,
          ${chatSetting("$2")} = 'nobody' AS off
@@ -751,6 +812,7 @@ export class StudyService {
     );
     const room = rows[0];
     if (!room || !room.member) return roomNotFound();
+    if (room.inGame) return studyBlockedInGame();
     if (!room.linked || room.player) return new AppError("This room has no chat", "CHAT_UNAVAILABLE", 400);
     // Same message and code as game chat (GameChatService)
     if (room.off) return new AppError("Chat is turned off in your settings", "CHAT_DISABLED", 403);

@@ -1,5 +1,5 @@
 import { z } from "zod";
-import { ALLOWED_FROM, COLOR_PALETTES } from "../models/Settings.js";
+import { ALLOWED_FROM, BOARD_THEMES, COLOR_PALETTES, PIECE_SETS } from "../models/Settings.js";
 
 export const updateSettingsSchema = z
   .object({
@@ -20,6 +20,10 @@ export const updateSettingsSchema = z
     challengesAllowedFrom: z.enum(ALLOWED_FROM).optional(),
     focusModeEnabled: z.boolean().optional(),
     colorPalette: z.enum(COLOR_PALETTES).optional(),
+    pieceSet: z.enum(PIECE_SETS).optional(),
+    boardTheme: z.enum(BOARD_THEMES).optional(),
+    blindfoldModeEnabled: z.boolean().optional(),
+    keyboardMoveInputEnabled: z.boolean().optional(),
   })
   .strict()
   .refine((data) => Object.keys(data).length > 0, {

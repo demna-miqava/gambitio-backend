@@ -81,6 +81,11 @@ export interface Game {
    * 040): finished, unrated, and shown only in history and review
    */
   tableGame: boolean;
+  /**
+   * Remaining clock in ms for the side that moved on each ply (migration 052):
+   * index 0 = ply 1 (White), index 1 = ply 2 (Black), ... Null on older or untimed games.
+   */
+  moveClocksMs: number[] | null;
 }
 
 /**
@@ -140,6 +145,11 @@ export interface GameResponse {
   opening: { id: string; eco: string; name: string } | null;
   /** Half-moves the opening played before the players took over (0 without one) */
   startPly: number;
+  /** Remaining clock in ms for each ply's mover (index 0 = ply 1), or null */
+  moveClocksMs: number[] | null;
+  /** Final remaining clocks in ms (useful for timeout/end-of-game review), or null */
+  whiteTimeLeftMs: number | null;
+  blackTimeLeftMs: number | null;
   whitePlayer: PlayerResponse;
   blackPlayer: PlayerResponse;
 }
@@ -155,7 +165,10 @@ export interface GameAccuracy {
  * was asked for with it. `accuracy` is from the review the player reading
  * the list saved for the game, null if they haven't.
  */
-export type GameListItem = Omit<GameResponse, "pgn" | "fen"> & {
+export type GameListItem = Omit<
+  GameResponse,
+  "pgn" | "fen" | "moveClocksMs" | "whiteTimeLeftMs" | "blackTimeLeftMs"
+> & {
   accuracy?: GameAccuracy | null;
   pgn?: string | null;
 };

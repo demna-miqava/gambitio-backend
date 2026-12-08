@@ -37,6 +37,8 @@ export const topics = {
   matchmaking: (userId: number) => `matchmaking:user:${userId}`,
   study: (roomId: number) => `study:${roomId}`,
   studyUser: (roomId: number, userId: number) => `study:${roomId}:user:${userId}`,
+  /** Every open study room socket belonging to a user (closed when a live game starts) */
+  studyAllForUser: (userId: number) => `study:user:${userId}`,
   /** Everyone with a tournament's lobby open */
   tournament: (tournamentId: number) => `tournament:${tournamentId}`,
   /**

@@ -34,10 +34,17 @@ import { hasHistoryFilters, type GameHistoryFilters } from "../repositories/game
 export const BOT_GAMES_PER_DAY = 200;
 
 export function toGameResponse(game: Game): GameResponse {
-  return { ...toGameListItem(game), pgn: game.pgn, fen: game.fen };
+  return {
+    ...toGameListItem(game),
+    pgn: game.pgn,
+    fen: game.fen,
+    moveClocksMs: game.moveClocksMs,
+    whiteTimeLeftMs: game.whiteTimeLeftMs,
+    blackTimeLeftMs: game.blackTimeLeftMs,
+  };
 }
 
-export function toGameListItem(game: Omit<Game, "pgn" | "fen">): GameListItem {
+export function toGameListItem(game: Omit<Game, "pgn" | "fen" | "moveClocksMs">): GameListItem {
   return {
     id: game.id,
     createdAt: game.createdAt,
@@ -78,7 +85,7 @@ export function toGameListItem(game: Omit<Game, "pgn" | "fen">): GameListItem {
   };
 }
 
-export function toLiveGameSummary(game: Omit<LiveGame, "pgn">): LiveGameSummary {
+export function toLiveGameSummary(game: Omit<LiveGame, "pgn" | "moveClocksMs">): LiveGameSummary {
   return {
     id: game.id,
     startedAt: game.createdAt,
@@ -643,10 +650,11 @@ export async function announceGameStart(fastify: FastifyInstance, { games, messa
         .catch((err) => fastify.log.error({ err, topic }, "Failed to announce a new game"))
     )
   );
-  await fastify.challenges.notifyDropped(
-    dropped,
-    games.flatMap((game) => [game.whiteId, game.blackId])
-  );
+  const startedPlayers = games.flatMap((game) => [game.whiteId, game.blackId]);
+  await Promise.all([
+    fastify.challenges.notifyDropped(dropped, startedPlayers),
+    ...startedPlayers.map((playerId) => fastify.study?.closeUserStudySockets(playerId)),
+  ]);
 }
 
 /**

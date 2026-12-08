@@ -20,6 +20,10 @@ const UPDATABLE = [
   "challengesAllowedFrom",
   "focusModeEnabled",
   "colorPalette",
+  "pieceSet",
+  "boardTheme",
+  "blindfoldModeEnabled",
+  "keyboardMoveInputEnabled",
 ] as const satisfies readonly (keyof UpdateSettingsRequest)[];
 
 // Every field an update can carry is listed above: one left out would be

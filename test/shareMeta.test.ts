@@ -2,7 +2,10 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import {
+  challengeTokenFromPath,
+  describeOpenChallenge,
   describeSharedGame,
+  parseOpenChallenge,
   parseSharedGame,
   shareTokenFromPath,
   withShareMeta,
@@ -146,4 +149,30 @@ test("usernames can't break out of the tags they are written into", () => {
   assert.ok(out.includes("&quot;&gt;&lt;script&gt;alert(1)&lt;/script&gt;"));
   assert.ok(out.includes("$&amp;&lt;/title&gt;$1&#39;"));
   assert.ok(out.includes('content="https://x/&quot;"'));
+});
+
+test("the Worker recognises open challenge link paths and describes them", () => {
+  const token = newShareToken();
+  assert.equal(challengeTokenFromPath(`/challenge/${token}`), token);
+  assert.equal(challengeTokenFromPath(`/challenge/${token}/`), token);
+  assert.equal(challengeTokenFromPath(`/share/${token}`), null);
+  assert.equal(challengeTokenFromPath("/challenge/short"), null);
+
+  const parsed = parseOpenChallenge({
+    challenge: {
+      time: 300,
+      increment: 3,
+      type: "blitz",
+      rated: true,
+      bestOf: 3,
+      matchMinutes: null,
+      opening: { name: "Sicilian Defense" },
+      challenger: { username: "alice", rating: 1620 },
+    },
+  });
+  assert.ok(parsed);
+  assert.deepEqual(describeOpenChallenge(parsed), {
+    title: "alice (1620) challenges you to Blitz 5+3 chess",
+    description: "Best of 3 · Rated · Sicilian Defense · Accept the challenge on Gambitio",
+  });
 });

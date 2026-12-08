@@ -15,23 +15,27 @@ const GAME_COLUMNS = `
   "whiteRatingChange", "blackRatingChange", "botId", rated, "seriesId", "seriesGame", "tournamentId",
   "openingId", "startPly",
   "whiteLagBudgetMs", "blackLagBudgetMs", "pausedAt", "drawDeclinedFor",
-  "whiteRematchAsked", "blackRematchAsked", "tableGame"`;
+  "whiteRematchAsked", "blackRematchAsked", "tableGame", "moveClocksMs"`;
 
-/** GAME_COLUMNS without the move list and position, for lists. */
-export const GAME_LIST_COLUMNS = GAME_COLUMNS.replace(/\bpgn, fen, /, "");
-if (GAME_LIST_COLUMNS === GAME_COLUMNS) throw new Error("GAME_LIST_COLUMNS must drop pgn and fen");
+/** GAME_COLUMNS without the move list, position and per-move clocks, for lists. */
+export const GAME_LIST_COLUMNS = GAME_COLUMNS.replace(/\bpgn, fen, /, "").replace(/, "moveClocksMs"/, "");
+if (GAME_LIST_COLUMNS === GAME_COLUMNS || GAME_LIST_COLUMNS.includes("moveClocksMs")) {
+  throw new Error("GAME_LIST_COLUMNS must drop pgn, fen and moveClocksMs");
+}
 
-export type GameListRow = Omit<Game, "pgn" | "fen">;
+export type GameListRow = Omit<Game, "pgn" | "fen" | "moveClocksMs">;
 
 /**
- * GAME_COLUMNS without the move list, for the lists of games in progress:
- * they show the position (fen) but never the moves, which grow with every
- * move and are most of a live row's size.
+ * GAME_COLUMNS without the move list and per-move clocks, for the lists of games
+ * in progress: they show the position (fen) but never the moves, which grow with
+ * every move and are most of a live row's size.
  */
-const LIVE_LIST_COLUMNS = GAME_COLUMNS.replace(/\bpgn, /, "");
-if (LIVE_LIST_COLUMNS === GAME_COLUMNS) throw new Error("LIVE_LIST_COLUMNS must drop pgn");
+const LIVE_LIST_COLUMNS = GAME_COLUMNS.replace(/\bpgn, /, "").replace(/, "moveClocksMs"/, "");
+if (LIVE_LIST_COLUMNS === GAME_COLUMNS || LIVE_LIST_COLUMNS.includes("moveClocksMs")) {
+  throw new Error("LIVE_LIST_COLUMNS must drop pgn and moveClocksMs");
+}
 
-export type LiveGameListRow = Omit<LiveGame, "pgn">;
+export type LiveGameListRow = Omit<LiveGame, "pgn" | "moveClocksMs">;
 
 export interface NewGame {
   whiteId: number;
@@ -81,6 +85,7 @@ export interface NewTableGame {
   result: GameResult;
   endReason: EndReason;
   winnerId: number | null;
+  moveClocksMs?: number[] | null;
 }
 
 export interface NewBotGame {
@@ -99,6 +104,7 @@ export interface NewBotGame {
   result: GameResult;
   endReason: EndReason;
   winnerId: number | null;
+  moveClocksMs?: number[] | null;
 }
 
 /** What a move (or an accepted takeback) writes to the game row. */
@@ -114,6 +120,10 @@ export interface SavedMove {
   drawDeclinedFor: number | null;
   whiteLagBudgetMs: number;
   blackLagBudgetMs: number;
+  /** Remaining clock in ms for the side that just moved (appended to moveClocksMs) */
+  moverClockMs?: number;
+  /** Truncates moveClocksMs to this ply length (used on takebacks) */
+  truncateClocksTo?: number;
 }
 
 /** An integer or NULL for inlining into SQL; anything else is a bug, so it throws. */
@@ -142,12 +152,21 @@ export function saveMoveStatement(
   // Clock values come from arithmetic on stored integers, but are rounded so
   // a fraction can never make the statement fail
   const ms = (value: number) => sqlInt(Math.round(value));
+  let clockHistorySql = "";
+  if (update.moverClockMs !== undefined) {
+    clockHistorySql = `, "moveClocksMs" = COALESCE("moveClocksMs", '{}'::integer[]) || ARRAY[${ms(update.moverClockMs)}]::integer[]`;
+  } else if (update.truncateClocksTo !== undefined) {
+    clockHistorySql =
+      update.truncateClocksTo <= 0
+        ? `, "moveClocksMs" = CASE WHEN "moveClocksMs" IS NULL THEN NULL ELSE '{}'::integer[] END`
+        : `, "moveClocksMs" = CASE WHEN "moveClocksMs" IS NULL THEN NULL ELSE "moveClocksMs"[1:${sqlInt(update.truncateClocksTo)}] END`;
+  }
   return `UPDATE games SET fen = ${text(update.fen)}, pgn = ${text(update.pgn)}, "numMoves" = ${sqlInt(update.numMoves)},
      "whiteTimeLeftMs" = ${ms(update.whiteTimeLeftMs)}, "blackTimeLeftMs" = ${ms(update.blackTimeLeftMs)},
      "lastMoveAt" = ${time(update.lastMoveAt)}, "deadlineAt" = ${time(update.deadlineAt)},
      "drawOfferedBy" = ${sqlInt(update.drawOfferedBy)}, "drawDeclinedFor" = ${sqlInt(update.drawDeclinedFor)},
      "whiteLagBudgetMs" = ${ms(update.whiteLagBudgetMs)}, "blackLagBudgetMs" = ${ms(update.blackLagBudgetMs)},
-     "takebackRequestedBy" = NULL, "takebackDeclinedFor" = NULL
+     "takebackRequestedBy" = NULL, "takebackDeclinedFor" = NULL${clockHistorySql}
    WHERE id = ${sqlInt(gameId)}`;
 }
 
@@ -225,6 +244,10 @@ export const gameRepository = {
   },
 
   async insert(db: Queryable, game: NewGame): Promise<LiveGame> {
+    const whiteStartMs = (game.odds?.whiteTime ?? game.time) * 1000;
+    const blackStartMs = (game.odds?.blackTime ?? game.time) * 1000;
+    const startPly = game.opening?.ply ?? 0;
+    const initialMoveClocksMs = Array.from({ length: startPly }, (_, i) => (i % 2 === 0 ? whiteStartMs : blackStartMs));
     const { rows } = await db.query<LiveGame>(
       `INSERT INTO games (
         "whiteId", "blackId", "whiteUsername", "blackUsername",
@@ -232,9 +255,9 @@ export const gameRepository = {
         time, increment, status, "numMoves",
         "whiteTimeLeftMs", "blackTimeLeftMs", "lastMoveAt", "deadlineAt", "seriesId", "seriesGame",
         "whiteTime", "blackTime", rated, "whiteProvisional", "blackProvisional", "tournamentId",
-        "openingId", "startPly", pgn, fen
+        "openingId", "startPly", pgn, fen, "moveClocksMs"
       ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, 'in_progress', $26, $11, $12, $13, $14, $15, $16,
-        $17, $18, $19, $20, $21, $22, $23, $27, $24, $25)
+        $17, $18, $19, $20, $21, $22, $23, $27, $24, $25, $28)
       RETURNING ${GAME_COLUMNS}`,
       [
         game.whiteId,
@@ -247,8 +270,8 @@ export const gameRepository = {
         game.blackAvatarUrl,
         game.time,
         game.increment,
-        (game.odds?.whiteTime ?? game.time) * 1000,
-        (game.odds?.blackTime ?? game.time) * 1000,
+        whiteStartMs,
+        blackStartMs,
         game.lastMoveAt,
         game.deadlineAt,
         game.seriesId ?? null,
@@ -262,9 +285,10 @@ export const gameRepository = {
         game.opening?.id ?? null,
         game.opening?.pgn ?? null,
         game.opening?.fen ?? null,
-        game.opening?.ply ?? 0,
+        startPly,
         // Again, for "startPly" (a smallint, where "numMoves" is an integer)
-        game.opening?.ply ?? 0,
+        startPly,
+        initialMoveClocksMs,
       ]
     );
     return rows[0]!;
@@ -313,9 +337,9 @@ export const gameRepository = {
         "tableGame", rated, "whiteId", "blackId", "whiteUsername", "blackUsername",
         "whiteRating", "blackRating", "whiteAvatarUrl", "blackAvatarUrl",
         time, increment, "whiteTime", "blackTime", status, pgn, fen, "numMoves", result, "endReason", "winnerId",
-        "endedAt"
+        "moveClocksMs", "endedAt"
       ) VALUES (true, false, $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, 'finished', $13, $14, $15, $16, $17,
-        $18, now())
+        $18, $19, now())
       RETURNING ${GAME_COLUMNS}`,
       [
         game.whiteId,
@@ -336,6 +360,7 @@ export const gameRepository = {
         game.result,
         game.endReason,
         game.winnerId,
+        game.moveClocksMs ?? null,
       ]
     );
     return rows[0]!;

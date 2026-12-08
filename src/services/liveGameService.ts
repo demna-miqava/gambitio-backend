@@ -337,7 +337,10 @@ export class LiveGameService {
     for (const game of fx.resumed) {
       if (!fx.ended.includes(game.id)) await this.restartAbsences(game, options.arrivingUserId);
     }
-    await this.fastify.challenges.notifyDropped(fx.droppedChallenges, fx.startedPlayers);
+    await Promise.all([
+      this.fastify.challenges.notifyDropped(fx.droppedChallenges, fx.startedPlayers),
+      ...fx.startedPlayers.map((playerId) => this.fastify.study?.closeUserStudySockets(playerId)),
+    ]);
   }
 
   /**
@@ -1119,6 +1122,7 @@ export class LiveGameService {
         drawDeclinedFor: game.drawDeclinedFor === userId ? null : game.drawDeclinedFor,
         whiteLagBudgetMs: clock.whiteLagBudgetMs ?? game.whiteLagBudgetMs,
         blackLagBudgetMs: clock.blackLagBudgetMs ?? game.blackLagBudgetMs,
+        moverClockMs: color === "white" ? clock.whiteMs : clock.blackMs,
       };
       // A game-ending move has more to write; any other goes out with COMMIT
       if (result.outcome) await gameRepository.saveMove(tx, gameId, update);
@@ -1397,6 +1401,7 @@ export class LiveGameService {
       drawDeclinedFor: game.drawDeclinedFor,
       whiteLagBudgetMs: game.whiteLagBudgetMs,
       blackLagBudgetMs: game.blackLagBudgetMs,
+      truncateClocksTo: position.ply,
     });
     fx.deadlines.push({ gameId: game.id, at: deadlineAt });
     fx.positions.push({ gameId: game.id, chess, pgn: position.pgn, ply: position.ply });

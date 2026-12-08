@@ -1,7 +1,15 @@
 import { Container, getContainer } from "@cloudflare/containers";
 import { backendHeaders } from "./clientRtt.js";
 import { isOutdatedClient } from "./clientVersion.js";
-import { describeSharedGame, parseSharedGame, shareTokenFromPath, withShareMeta } from "./shareMeta.js";
+import {
+  challengeTokenFromPath,
+  describeOpenChallenge,
+  describeSharedGame,
+  parseOpenChallenge,
+  parseSharedGame,
+  shareTokenFromPath,
+  withShareMeta,
+} from "./shareMeta.js";
 
 /*
  * Gambitio on Cloudflare: this Worker serves the built frontend
@@ -240,8 +248,12 @@ const SHARE_META_TIMEOUT_MS = 3_000;
 async function sharePage(request: Request, env: Env, backend: { fetch(request: Request): Promise<Response> }): Promise<Response> {
   const page = await env.ASSETS.fetch(request);
   const url = new URL(request.url);
-  const token = request.method === "GET" || request.method === "HEAD" ? shareTokenFromPath(url.pathname) : null;
-  if (!token || !page.ok || !(page.headers.get("content-type") ?? "").includes("text/html")) return page;
+  const canPreview = request.method === "GET" || request.method === "HEAD";
+  const shareToken = canPreview ? shareTokenFromPath(url.pathname) : null;
+  const challengeToken = canPreview && !shareToken ? challengeTokenFromPath(url.pathname) : null;
+  if ((!shareToken && !challengeToken) || !page.ok || !(page.headers.get("content-type") ?? "").includes("text/html")) {
+    return page;
+  }
   if (request.method === "HEAD") {
     // The same headers a GET gets (below), without asking the backend
     const headers = new Headers(page.headers);
@@ -261,22 +273,30 @@ async function sharePage(request: Request, env: Env, backend: { fetch(request: R
     if (ip) headers.set("cf-connecting-ip", ip);
     // The whole answer, body included, within the time; an answer that
     // comes too late is dropped
+    const endpoint = shareToken
+      ? `/api/shared-games/${shareToken}`
+      : `/api/challenges/open/${challengeToken}`;
     const lookup = (async () => {
-      const response = await backend.fetch(new Request(new URL(`/api/shared-games/${token}`, url), { headers }));
+      const response = await backend.fetch(new Request(new URL(endpoint, url), { headers }));
       if (!response.ok) {
         await response.body?.cancel();
         return null;
       }
-      return parseSharedGame(await response.json());
+      const json: unknown = await response.json();
+      if (shareToken) {
+        const game = parseSharedGame(json);
+        return game ? describeSharedGame(game) : null;
+      }
+      const challenge = parseOpenChallenge(json);
+      return challenge ? describeOpenChallenge(challenge) : null;
     })();
     lookup.catch(() => {});
-    const game = await Promise.race([
+    meta = await Promise.race([
       lookup,
       new Promise<null>((resolve) => {
         timer = setTimeout(() => resolve(null), SHARE_META_TIMEOUT_MS);
       }),
     ]);
-    if (game) meta = describeSharedGame(game);
   } catch (error) {
     console.log("Share page sent without its preview", String(error));
   } finally {

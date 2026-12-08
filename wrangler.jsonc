@@ -30,7 +30,8 @@
 		"not_found_handling": "single-page-application",
 		"run_worker_first": [
 			"/api/*",
-			"/share/*"
+			"/share/*",
+			"/challenge/*"
 		],
 	},
 	// The backend (Dockerfile). "basic" is 1/4 vCPU and 1 GiB. ("lite", 1/16

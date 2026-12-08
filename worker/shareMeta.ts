@@ -11,9 +11,73 @@
 
 /** A share page's address; the token is what src/utils/shareToken.ts makes. */
 const SHARE_PATH = /^\/share\/([0-9A-Za-z]{14})\/?$/;
+/** An open challenge link's address. */
+const CHALLENGE_PATH = /^\/challenge\/([0-9A-Za-z]{14})\/?$/;
 
 export function shareTokenFromPath(pathname: string): string | null {
   return SHARE_PATH.exec(pathname)?.[1] ?? null;
+}
+
+export function challengeTokenFromPath(pathname: string): string | null {
+  return CHALLENGE_PATH.exec(pathname)?.[1] ?? null;
+}
+
+/** The fields of GET /api/challenges/open/:token the preview is written from. */
+export interface SharedOpenChallenge {
+  time: number;
+  increment: number;
+  type: string | null;
+  rated: boolean;
+  bestOf: number;
+  matchMinutes: number | null;
+  opening: { name: string } | null;
+  challenger: { username: string; rating: number };
+}
+
+export function parseOpenChallenge(body: unknown): SharedOpenChallenge | null {
+  if (typeof body !== "object" || body === null) return null;
+  const root = body as Record<string, unknown>;
+  const raw = typeof root.challenge === "object" && root.challenge !== null ? (root.challenge as Record<string, unknown>) : root;
+  const time = count(raw.time);
+  const challengerObj = typeof raw.challenger === "object" && raw.challenger !== null ? (raw.challenger as Record<string, unknown>) : null;
+  const username = challengerObj ? text(challengerObj.username, 100) : null;
+  const rating = challengerObj ? count(challengerObj.rating) : null;
+  if (time === null || time <= 0 || !username || rating === null) return null;
+  const openingObj = typeof raw.opening === "object" && raw.opening !== null ? (raw.opening as Record<string, unknown>) : null;
+  const openingName = openingObj ? text(openingObj.name, 120) : null;
+  return {
+    time,
+    increment: count(raw.increment) ?? 0,
+    type: text(raw.type, 20),
+    rated: raw.rated !== false,
+    bestOf: count(raw.bestOf) ?? 1,
+    matchMinutes: count(raw.matchMinutes),
+    opening: openingName ? { name: openingName } : null,
+    challenger: { username, rating },
+  };
+}
+
+export function describeOpenChallenge(challenge: SharedOpenChallenge): ShareMeta {
+  const { username, rating } = challenge.challenger;
+  const tc = `${challenge.type ? `${challenge.type[0]!.toUpperCase()}${challenge.type.slice(1)} ` : ""}${clockLabel(challenge.time, challenge.increment)}`;
+  const title = `${username} (${rating}) challenges you to ${tc} chess`;
+  const format =
+    challenge.matchMinutes !== null
+      ? `${challenge.matchMinutes}-minute match`
+      : challenge.bestOf === 2
+        ? "Mirror match"
+        : challenge.bestOf > 1
+          ? `Best of ${challenge.bestOf}`
+          : null;
+  const description = [
+    format,
+    challenge.rated ? "Rated" : "Casual",
+    challenge.opening?.name ?? null,
+    "Accept the challenge on Gambitio",
+  ]
+    .filter(Boolean)
+    .join(" · ");
+  return { title, description };
 }
 
 /** The fields of GET /api/shared-games/:token the preview is written from. */
