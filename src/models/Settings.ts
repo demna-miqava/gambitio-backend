@@ -12,11 +12,22 @@ export const COLOR_PALETTES = [
 ] as const;
 export type ColorPalette = (typeof COLOR_PALETTES)[number];
 
-/** Same values as the CHECK in migrations/054_board_ux_settings.sql */
+/** Same values as the CHECK in migrations/054_board_ux_settings.sql and 055_more_board_themes.sql */
 export const PIECE_SETS = ["merida", "cburnett", "alpha", "neo"] as const;
 export type PieceSet = (typeof PIECE_SETS)[number];
 
-export const BOARD_THEMES = ["wood", "slate", "forest", "ocean", "sand"] as const;
+export const BOARD_THEMES = [
+  "wood",
+  "slate",
+  "forest",
+  "ocean",
+  "sand",
+  "moss",
+  "clay",
+  "obsidian",
+  "cobalt",
+  "espresso",
+] as const;
 export type BoardTheme = (typeof BOARD_THEMES)[number];
 
 /** Same values as the messages_allowed_from enum (migration 001) */
