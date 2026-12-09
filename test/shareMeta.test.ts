@@ -113,13 +113,19 @@ test("the game is written into the real index.html's head", async () => {
   }
   assert.ok(!out.includes('rel="canonical"'));
   assert.ok(!out.includes("Play chess online with friends"));
+  // Nor does the home page's structured data go out under a share page's address
+  assert.ok(html.includes("application/ld+json"));
+  assert.ok(!out.includes("application/ld+json"));
 });
 
 test("a share page never names the home page as its canonical address", () => {
   const html =
-    '<html><head><title>Gambitio</title>\n    <link rel="canonical" href="https://x/" />\n    <meta property="og:title" content="Gambitio" />\n  </head><body></body></html>';
+    '<html><head><title>Gambitio</title>\n    <link rel="canonical" href="https://x/" />\n    <script type="application/ld+json">\n      { "url": "https://x/" }\n    </script>\n    <meta property="og:title" content="Gambitio" />\n    <script src="/theme-init.js"></script>\n  </head><body></body></html>';
   const out = withShareMeta(html, { url: "https://x/share/abc", image: "https://x/logo.png", meta: null });
   assert.ok(!out.includes("canonical"));
+  assert.ok(!out.includes("ld+json"));
+  assert.ok(!out.includes('"url": "https://x/"'));
+  assert.ok(out.includes('<script src="/theme-init.js"></script>'));
   // Without a game the site's own preview stays
   assert.ok(out.includes('<meta property="og:title" content="Gambitio" />'));
   assert.ok(out.includes('<meta name="robots" content="noindex" />'));

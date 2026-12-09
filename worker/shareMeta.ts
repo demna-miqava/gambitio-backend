@@ -197,7 +197,8 @@ const escapeHtml = (value: string) =>
  * title, description and Open Graph / Twitter tags when there is a game.
  * Those take the place of the home page's own in index.html (an unfurler
  * reads the first og:title it finds); the canonical link there, which names
- * the home page, always goes.
+ * the home page, always goes, and so does the structured data (JSON-LD),
+ * which describes the site as the home page does.
  * `url` is the page's own address and `image` an absolute image URL.
  * Everything from the game is escaped: usernames are players' text.
  */
@@ -206,7 +207,9 @@ export function withShareMeta(
   page: { url: string; image: string; meta: ShareMeta | null }
 ): string {
   const tags = ['<meta name="robots" content="noindex" />'];
-  let out = html.replace(/<link\s+rel="canonical"[^>]*>\s*/gi, "");
+  let out = html
+    .replace(/<link\s+rel="canonical"[^>]*>\s*/gi, "")
+    .replace(/<script\s+type="application\/ld\+json"[^>]*>[\s\S]*?<\/script>\s*/gi, "");
   if (page.meta) {
     const title = escapeHtml(page.meta.title);
     const description = escapeHtml(page.meta.description);
