@@ -45,10 +45,11 @@ describe("settings updates", { skip: !integrationEnabled && "TEST_POSTGRES_URL /
   test("the route still updates what it is sent and refuses unknown fields", async () => {
     const patch = (payload: object) =>
       app.inject({ method: "PATCH", url: "/api/settings", headers: { authorization: `Bearer ${user.clerkId}` }, payload });
-    const ok = await patch({ gameChatAllowedFrom: "nobody", colorPalette: "ink" });
+    const ok = await patch({ gameChatAllowedFrom: "nobody", colorPalette: "ink", bestMoveArrowEnabled: false });
     assert.equal(ok.statusCode, 200, ok.body);
     assert.equal(ok.json().data.gameChatAllowedFrom, "nobody");
     assert.equal(ok.json().data.colorPalette, "ink");
+    assert.equal(ok.json().data.bestMoveArrowEnabled, false);
     assert.equal((await patch({ userId: 5 })).statusCode, 400);
   });
 });

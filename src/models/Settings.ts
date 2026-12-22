@@ -60,6 +60,7 @@ export interface Settings {
   boardTheme: BoardTheme;
   blindfoldModeEnabled: boolean;
   keyboardMoveInputEnabled: boolean;
+  bestMoveArrowEnabled: boolean;
 }
 
 export type UpdateSettingsRequest = {

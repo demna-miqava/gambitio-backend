@@ -24,6 +24,7 @@ export const updateSettingsSchema = z
     boardTheme: z.enum(BOARD_THEMES).optional(),
     blindfoldModeEnabled: z.boolean().optional(),
     keyboardMoveInputEnabled: z.boolean().optional(),
+    bestMoveArrowEnabled: z.boolean().optional(),
   })
   .strict()
   .refine((data) => Object.keys(data).length > 0, {

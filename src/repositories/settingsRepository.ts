@@ -24,6 +24,7 @@ const UPDATABLE = [
   "boardTheme",
   "blindfoldModeEnabled",
   "keyboardMoveInputEnabled",
+  "bestMoveArrowEnabled",
 ] as const satisfies readonly (keyof UpdateSettingsRequest)[];
 
 // Every field an update can carry is listed above: one left out would be
